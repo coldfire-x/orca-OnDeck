@@ -1079,4 +1079,428 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
 
     await view.unmount()
   })
+
+  test('R1-01: Editing another draft after delete immediately clears undo snapshot and notice so edit cannot be reverted', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-a', '草稿 A', NOW - 10 * MIN),
+          makeDraft('d-b', '草稿 B 原文', NOW - 20 * MIN)
+        ])
+      }
+    })
+
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+    assertClean(view, 'R1-01 mount')
+
+    // Delete A -> delete notice & Undo button appear.
+    await view.press({ testId: 'delete-button-d-a' })
+    await view.settled()
+    assert.ok(view.find({ testId: 'top-notice' }), 'delete notice should appear')
+    assert.ok(view.find({ testId: 'undo-button' }), 'undo button should appear after delete')
+
+    // Open B for editing -> Undo button & delete notice MUST disappear immediately.
+    await view.press({ testId: 'draft-body-d-b' })
+    await view.settled()
+    assertClean(view, 'R1-01 startEdit B')
+    assert.equal(view.find({ testId: 'undo-button' }), null, 'undo button must clear on startEdit')
+    assert.equal(view.find({ testId: 'top-notice' }), null, 'delete notice must clear on startEdit')
+
+    // Edit B and save (via collapse).
+    await view.type({ testId: 'edit-textarea-d-b' }, '·已修改')
+    await view.press({ testId: 'collapse-button-d-b' })
+    await view.settled()
+
+    assertClean(view, 'R1-01 after edit B')
+    assert.equal(view.find({ testId: 'undo-button' }), null)
+    assert.equal(view.find({ testId: 'top-notice' }), null)
+
+    const saved = view.persisted.storage.drafts as {
+      items: { id: string; text: string }[]
+      deleted: { id: string }[]
+    }
+    assert.deepEqual(
+      saved.items.map((i) => ({ id: i.id, text: i.text })),
+      [{ id: 'd-b', text: '草稿 B 原文·已修改' }]
+    )
+    assert.deepEqual(
+      saved.deleted.map((d) => d.id),
+      ['d-a']
+    )
+
+    await view.unmount()
+
+    // Also verify Clear Copied -> open/edit remaining draft clears undo & notice immediately.
+    const hostClear = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-c1', '已复制项', NOW - 10 * MIN, NOW - 2 * MIN),
+          makeDraft('d-c2', '未复制项', NOW - 20 * MIN)
+        ])
+      }
+    })
+    const viewClear = await mount(panel, { host: hostClear, locale: 'zh-CN' })
+    await viewClear.press({ testId: 'clear-copied-button' })
+    await viewClear.settled()
+    assert.ok(viewClear.find({ testId: 'undo-button' }))
+
+    await viewClear.press({ testId: 'draft-body-d-c2' })
+    await viewClear.settled()
+    assertClean(viewClear, 'R1-01 clear then startEdit')
+    assert.equal(viewClear.find({ testId: 'undo-button' }), null)
+    assert.equal(viewClear.find({ testId: 'top-notice' }), null)
+    await viewClear.unmount()
+  })
+
+  test('R1-02: Unmounting before composer autosave debounce fires flushes pending composer text once', async () => {
+    const host = mockHost({ capabilities: ['storage:own'], storage: {} })
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+
+    await view.type({ testId: 'composer' }, '未满一秒就卸载的顶部草稿')
+    assert.equal(host.callsOf('storage.set').length, 0, 'debounce timer should not have fired yet')
+
+    // Unmount BEFORE AUTO_SAVE_DEBOUNCE_MS elapses.
+    await view.unmount()
+
+    const composeWrites = host
+      .callsOf('storage.set')
+      .filter((p) => (p as { key: string }).key === 'compose')
+    assert.equal(composeWrites.length, 1, 'dispose must flush pending composer save exactly once')
+
+    // Remount on the same host and verify text is persisted and shown.
+    const remounted = await mount(panel, { host, locale: 'zh-CN' })
+    assertClean(remounted, 'R1-02 remount')
+    assert.equal(remounted.valueOf({ testId: 'composer' }), '未满一秒就卸载的顶部草稿')
+    assert.equal(remounted.find({ testId: 'park-button' })?.disabled, false)
+
+    // Waiting past the original debounce window must NOT trigger any duplicate write.
+    await sleep(AUTO_SAVE_DEBOUNCE_MS + 100)
+    await remounted.settled()
+    const composeWritesAfter = host
+      .callsOf('storage.set')
+      .filter((p) => (p as { key: string }).key === 'compose')
+    assert.equal(composeWritesAfter.length, 1, 'cancelled timer must not cause duplicate write')
+
+    await remounted.unmount()
+  })
+
+  test('R1-03: Unmounting before inline draft edit debounce fires flushes pending draft edit once', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '旧草稿内容', NOW - 5 * MIN)])
+      }
+    })
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+
+    await view.press({ testId: 'draft-body-d-1' })
+    await view.type({ testId: 'edit-textarea-d-1' }, '·卸载前新字')
+    assert.equal(host.callsOf('storage.set').length, 0, 'edit debounce timer should not have fired yet')
+
+    // Unmount BEFORE AUTO_SAVE_DEBOUNCE_MS elapses.
+    await view.unmount()
+
+    const draftWrites = host
+      .callsOf('storage.set')
+      .filter((p) => (p as { key: string }).key === 'drafts')
+    assert.equal(draftWrites.length, 1, 'dispose must flush pending draft edit exactly once')
+
+    // Remount on the same host and verify the edited text was persisted.
+    const remounted = await mount(panel, { host, locale: 'zh-CN' })
+    assertClean(remounted, 'R1-03 remount')
+    assert.ok(remounted.find({ text: '旧草稿内容·卸载前新字' }))
+
+    await remounted.unmount()
+
+    // Also verify a rejecting storage.set on unmount causes no unhandled rejection or panel error.
+    const failHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '原文', NOW - 5 * MIN)])
+      },
+      results: {
+        'storage.set': () => {
+          throw hostError('unavailable', 'Disk write error on close')
+        }
+      }
+    })
+    const failView = await mount(panel, { host: failHost, locale: 'zh-CN' })
+    await failView.type({ testId: 'composer' }, '关闭时写入失败')
+    await failView.unmount()
+    assertClean(failView, 'R1-03 reject on unmount')
+  })
+
+  test('R1-04: Copy succeeds while marking copied fails to write shows danger notice naming action without composer Unsaved error', async () => {
+    for (const locale of ['zh-CN', 'en'] as const) {
+      const msg = getMessages(locale)
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          drafts: makeDraftsStorage([makeDraft('d-1', '需要复制的草稿', NOW - 5 * MIN)])
+        },
+        requests: { copy: { ok: true } },
+        results: {
+          'storage.set': (params: { key: string }) => {
+            if (params.key === 'drafts') {
+              throw hostError('unavailable', 'Drafts write failed')
+            }
+            return { ok: true }
+          }
+        }
+      })
+
+      const view = await mount(panel, { host, locale })
+      await view.press({ testId: 'copy-button-d-1' })
+      await view.settled()
+
+      assertClean(view, `R1-04 ${locale}`)
+      const notice = view.find({ testId: 'top-notice' })
+      assert.ok(notice, 'danger notice should appear in notice area')
+      assert.equal(notice.props.tone, 'danger')
+      assert.ok(
+        notice.text.includes(msg.actionLabels.copyMark),
+        `notice should name copy-mark action (${locale}): ${notice.text}`
+      )
+      assert.equal(notice.text, msg.actionSaveFailed(msg.actionLabels.copyMark))
+
+      // Top composer must NOT show Unsaved or save-failed Callout!
+      assert.equal(view.find({ testId: 'composer-save-error' }), null)
+      assert.notEqual(view.find({ testId: 'composer-status' })?.text, msg.unsaved)
+
+      // No phantom Copied badge when write rejected.
+      assert.equal(view.find({ testId: 'copied-badge-d-1' }), null)
+
+      await view.unmount()
+    }
+
+    // Manual copy done ("I copied it") failing to write drafts also shows danger notice without composer error.
+    const zhMsg = getMessages('zh-CN')
+    const manualHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '手动复制的草稿', NOW - 5 * MIN)])
+      },
+      requests: { copy: { ok: false } },
+      results: {
+        'storage.set': () => {
+          throw hostError('unavailable', 'Manual copy mark write failed')
+        }
+      }
+    })
+    const manualView = await mount(panel, { host: manualHost, locale: 'zh-CN' })
+    await manualView.press({ testId: 'copy-button-d-1' })
+    await manualView.settled()
+    await manualView.press({ testId: 'manual-copy-done-d-1' })
+    await manualView.settled()
+
+    assertClean(manualView, 'R1-04 manual copy fail')
+    const manualNotice = manualView.find({ testId: 'top-notice' })
+    assert.ok(manualNotice)
+    assert.equal(manualNotice.props.tone, 'danger')
+    assert.equal(manualNotice.text, zhMsg.actionSaveFailed(zhMsg.actionLabels.copyMark))
+    assert.equal(manualView.find({ testId: 'composer-save-error' }), null)
+    assert.equal(manualView.find({ testId: 'copied-badge-d-1' }), null)
+    await manualView.unmount()
+  })
+
+  test('R1-05: Delete, Clear copied, Undo, and Restore write failures show danger notice naming action and preserve local state without composer error', async () => {
+    const msg = getMessages('zh-CN')
+
+    // 1. Delete fails to write
+    const delHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '保留不丢', NOW - 5 * MIN)])
+      },
+      results: {
+        'storage.set': () => {
+          throw hostError('unavailable', 'Disk error')
+        }
+      }
+    })
+    const delView = await mount(panel, { host: delHost, locale: 'zh-CN' })
+    await delView.press({ testId: 'delete-button-d-1' })
+    await delView.settled()
+    assertClean(delView, 'R1-05 delete fail')
+    const delNotice = delView.find({ testId: 'top-notice' })
+    assert.ok(delNotice)
+    assert.equal(delNotice.props.tone, 'danger')
+    assert.equal(delNotice.text, msg.actionSaveFailed(msg.actionLabels.delete))
+    assert.equal(delView.find({ testId: 'composer-save-error' }), null)
+    assert.notEqual(delView.find({ testId: 'composer-status' })?.text, msg.unsaved)
+    assert.equal(delView.find({ testId: 'parked-count' })?.text, '1', 'item must remain on write failure')
+    await delView.unmount()
+
+    // 2. Clear copied fails to write
+    const clearHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '已复制项', NOW - 5 * MIN, NOW - MIN)])
+      },
+      results: {
+        'storage.set': () => {
+          throw hostError('unavailable', 'Disk error')
+        }
+      }
+    })
+    const clearView = await mount(panel, { host: clearHost, locale: 'zh-CN' })
+    await clearView.press({ testId: 'clear-copied-button' })
+    await clearView.settled()
+    assertClean(clearView, 'R1-05 clear fail')
+    const clearNotice = clearView.find({ testId: 'top-notice' })
+    assert.ok(clearNotice)
+    assert.equal(clearNotice.props.tone, 'danger')
+    assert.equal(clearNotice.text, msg.actionSaveFailed(msg.actionLabels.clearCopied))
+    assert.equal(clearView.find({ testId: 'composer-save-error' }), null)
+    assert.equal(clearView.find({ testId: 'parked-count' })?.text, '1')
+    await clearView.unmount()
+
+    // 3. Undo fails to write (delete succeeds first, then undo write rejects)
+    let failUndoWrite = false
+    const undoHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '先删后撤', NOW - 5 * MIN)])
+      },
+      results: {
+        'storage.set': () => {
+          if (failUndoWrite) {
+            throw hostError('unavailable', 'Undo write error')
+          }
+          return { ok: true }
+        }
+      }
+    })
+    const undoView = await mount(panel, { host: undoHost, locale: 'zh-CN' })
+    await undoView.press({ testId: 'delete-button-d-1' })
+    await undoView.settled()
+    assert.ok(undoView.find({ testId: 'undo-button' }))
+
+    failUndoWrite = true
+    await undoView.press({ testId: 'undo-button' })
+    await undoView.settled()
+    assertClean(undoView, 'R1-05 undo fail')
+    const undoNotice = undoView.find({ testId: 'top-notice' })
+    assert.ok(undoNotice)
+    assert.equal(undoNotice.props.tone, 'danger')
+    assert.equal(undoNotice.text, msg.actionSaveFailed(msg.actionLabels.undo))
+    assert.equal(undoView.find({ testId: 'composer-save-error' }), null)
+    assert.equal(undoView.find({ testId: 'parked-count' })?.text, '0')
+    await undoView.unmount()
+
+    // 4. Restore fails to write
+    const restoreHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage(
+          [],
+          [{ id: 'del-1', text: '待恢复项', parkedAt: NOW - 20 * MIN, deletedAt: NOW - 2 * MIN }]
+        )
+      },
+      results: {
+        'storage.set': () => {
+          throw hostError('unavailable', 'Restore write error')
+        }
+      }
+    })
+    const restoreView = await mount(panel, { host: restoreHost, locale: 'zh-CN' })
+    await restoreView.toggle({ testId: 'recently-deleted' })
+    await restoreView.settled()
+    await restoreView.press({ testId: 'restore-button-del-1' })
+    await restoreView.settled()
+    assertClean(restoreView, 'R1-05 restore fail')
+    const restoreNotice = restoreView.find({ testId: 'top-notice' })
+    assert.ok(restoreNotice)
+    assert.equal(restoreNotice.props.tone, 'danger')
+    assert.equal(restoreNotice.text, msg.actionSaveFailed(msg.actionLabels.restore))
+    assert.equal(restoreView.find({ testId: 'composer-save-error' }), null)
+    assert.equal(restoreView.find({ testId: 'parked-count' })?.text, '0')
+    assert.ok(restoreView.find({ testId: 'deleted-item-del-1' }), 'deleted item must stay on write failure')
+    await restoreView.unmount()
+  })
+
+  test('R1-06: Park succeeds on drafts write but fails clearing compose shows clear danger notice and recovers on Retry save', async () => {
+    const msg = getMessages('zh-CN')
+    let failComposeClear = true
+    const writes: { key: string; value: JsonValue }[] = []
+
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        compose: { v: 1, text: '要停放的草稿', updatedAt: NOW - 1000 },
+        drafts: makeDraftsStorage([])
+      },
+      results: {
+        'storage.set': (params: { key: string; value: JsonValue }) => {
+          if (params.key === 'compose' && failComposeClear) {
+            throw hostError('unavailable', 'Compose clear failed')
+          }
+          writes.push(params)
+          return { ok: true }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+    await view.press({ testId: 'park-button' })
+    await view.settled()
+
+    assertClean(view, 'R1-06 park partial failure')
+    // Draft IS parked in the list, composer is emptied so user cannot duplicate-park.
+    assert.equal(view.find({ testId: 'parked-count' })?.text, '1')
+    assert.ok(view.find({ text: '要停放的草稿' }))
+    assert.equal(view.valueOf({ testId: 'composer' }), '')
+    assert.equal(view.find({ testId: 'park-button' })?.disabled, true)
+
+    // Danger notice clarifies the draft is already parked and only clearing composer failed.
+    const notice = view.find({ testId: 'top-notice' })
+    assert.ok(notice)
+    assert.equal(notice.props.tone, 'danger')
+    assert.equal(notice.text, msg.parkClearComposeFailedNotice)
+
+    // Composer Retry save is available to complete clearing compose.
+    assert.ok(view.find({ testId: 'composer-save-error' }))
+    assert.ok(view.find({ testId: 'retry-composer-save' }))
+
+    failComposeClear = false
+    await view.press({ testId: 'retry-composer-save' })
+    await view.settled()
+
+    assertClean(view, 'R1-06 retry recovered')
+    assert.equal(view.find({ testId: 'composer-save-error' }), null)
+    assert.equal(view.find({ testId: 'top-notice' }), null)
+    const composeWrite = writes.find((w) => w.key === 'compose')
+    assert.ok(composeWrite)
+    assert.equal((composeWrite.value as { text: string }).text, '')
+
+    await view.unmount()
+
+    // Also verify when Park's first write (drafts) fails: danger notice names Park, composer text stays, no composer-save-error.
+    const firstFailHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        compose: { v: 1, text: '首次写入失败的草稿', updatedAt: NOW - 1000 },
+        drafts: makeDraftsStorage([])
+      },
+      results: {
+        'storage.set': () => {
+          throw hostError('unavailable', 'Drafts write failed')
+        }
+      }
+    })
+    const firstFailView = await mount(panel, { host: firstFailHost, locale: 'zh-CN' })
+    await firstFailView.press({ testId: 'park-button' })
+    await firstFailView.settled()
+    assertClean(firstFailView, 'R1-06 park first write fail')
+    const firstFailNotice = firstFailView.find({ testId: 'top-notice' })
+    assert.ok(firstFailNotice)
+    assert.equal(firstFailNotice.props.tone, 'danger')
+    assert.equal(firstFailNotice.text, msg.actionSaveFailed(msg.actionLabels.park))
+    assert.equal(firstFailView.valueOf({ testId: 'composer' }), '首次写入失败的草稿')
+    assert.equal(firstFailView.find({ testId: 'composer-save-error' }), null)
+    assert.equal(firstFailView.find({ testId: 'parked-count' })?.text, '0')
+    await firstFailView.unmount()
+  })
 })

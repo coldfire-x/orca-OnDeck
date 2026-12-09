@@ -58,6 +58,15 @@ describe('On Deck i18n (zh-CN & en)', () => {
     assert.equal(m.copiedNotice('检查 skills…'), '已复制「检查 skills…」，到输入框按 ⌘V 粘贴。')
     assert.equal(m.deletedNotice('检查 skills…'), '已删除「检查 skills…」。')
     assert.equal(m.clearedNotice(2), '已清除 2 条已复制的草稿。')
+    assert.equal(m.actionLabels.park, '停放')
+    assert.equal(m.actionLabels.copyMark, '标记已复制')
+    assert.equal(m.actionLabels.delete, '删除')
+    assert.equal(m.actionLabels.clearCopied, '清除已复制')
+    assert.equal(m.actionLabels.undo, '撤销')
+    assert.equal(m.actionLabels.restore, '恢复')
+    assert.equal(m.actionSaveFailed(m.actionLabels.copyMark), '「标记已复制」没保存上，请重试。')
+    assert.equal(m.actionSaveFailed(m.actionLabels.delete), '「删除」没保存上，请重试。')
+    assert.equal(m.parkClearComposeFailedNotice, '已停放，但输入框未能清空，请重试保存。')
 
     // Never translate "On Deck" or "N on deck"
     assert.equal(m.statusBarText(0), '')
@@ -92,6 +101,24 @@ describe('On Deck i18n (zh-CN & en)', () => {
     assert.equal(m.copiedNotice('check skills…'), 'Copied "check skills…". Press ⌘V in your input box to paste.')
     assert.equal(m.deletedNotice('check skills…'), 'Deleted "check skills…".')
     assert.equal(m.clearedNotice(2), 'Cleared 2 copied drafts.')
+    assert.equal(m.actionLabels.park, 'Park')
+    assert.equal(m.actionLabels.copyMark, 'Mark as copied')
+    assert.equal(m.actionLabels.delete, 'Delete')
+    assert.equal(m.actionLabels.clearCopied, 'Clear copied')
+    assert.equal(m.actionLabels.undo, 'Undo')
+    assert.equal(m.actionLabels.restore, 'Restore')
+    assert.equal(
+      m.actionSaveFailed(m.actionLabels.copyMark),
+      'Could not save "Mark as copied". Please try again.'
+    )
+    assert.equal(
+      m.actionSaveFailed(m.actionLabels.delete),
+      'Could not save "Delete". Please try again.'
+    )
+    assert.equal(
+      m.parkClearComposeFailedNotice,
+      'Parked, but could not clear the input box. Retry save.'
+    )
     assert.equal(m.statusBarText(0), '')
     assert.equal(m.statusBarText(5), '5 on deck')
     assert.equal(

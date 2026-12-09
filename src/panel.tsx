@@ -24,7 +24,7 @@ import {
 import type { JsonValue, PanelContext } from 'orca'
 import './protocol'
 import { formatRelativeTime, getMessages } from './i18n'
-import type { Messages } from './i18n'
+import type { DraftActionKey, Messages } from './i18n'
 import {
   COPY_PREVIEW_CHARS,
   MAX_DRAFT_LENGTH,
@@ -61,9 +61,11 @@ type LoadState = 'loading' | 'ready' | 'loadError'
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
 
 type NoticeState =
-  | { kind: 'copied'; preview: string; canUndo: false }
-  | { kind: 'deleted'; preview: string; canUndo: true }
-  | { kind: 'cleared'; count: number; canUndo: true }
+  | { kind: 'copied'; preview: string; canUndo: false; tone?: 'neutral' }
+  | { kind: 'deleted'; preview: string; canUndo: true; tone?: 'neutral' }
+  | { kind: 'cleared'; count: number; canUndo: true; tone?: 'neutral' }
+  | { kind: 'actionError'; action: DraftActionKey; canUndo: false; tone: 'danger' }
+  | { kind: 'parkClearFailed'; canUndo: false; tone: 'danger' }
 
 /**
  * Optional check-only seed passed via `persisted.plugin.__checkPreview` in `src/panel.check.ts`
@@ -93,6 +95,7 @@ const noticeAtom = atom<NoticeState | null>(null)
 const undoSnapshotAtom = atom<DraftsData | null>(null)
 const recentlyDeletedOpenAtom = atom<boolean>(false)
 const nowAtom = atom<number>(Date.now())
+// Read-only seed for `orca plugin check` scenarios (`src/panel.check.ts`); never written at runtime.
 const checkPreviewAtom = atom<CheckPreviewSeed | null>('__checkPreview', null, {
   persist: 'plugin'
 })
@@ -158,6 +161,10 @@ function renderNoticeText(notice: NoticeState, msg: Messages): string {
       return msg.deletedNotice(notice.preview)
     case 'cleared':
       return msg.clearedNotice(notice.count)
+    case 'actionError':
+      return msg.actionSaveFailed(msg.actionLabels[notice.action])
+    case 'parkClearFailed':
+      return msg.parkClearComposeFailedNotice
   }
 }
 
@@ -166,10 +173,16 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
   let loadGeneration = 0
   let composerTimer: ReturnType<typeof setTimeout> | null = null
   let editTimer: ReturnType<typeof setTimeout> | null = null
+  let composerDirty = false
   let editDirty = false
   let lastWrittenComposeJson: string | null = null
   let lastWrittenDraftsJson: string | null = null
   let fixedNow: number | null = null
+
+  const clearUndoAndNotice = (): void => {
+    set(undoSnapshotAtom, null)
+    set(noticeAtom, null)
+  }
 
   const getNow = (): number => {
     const ts = fixedNow ?? Date.now()
@@ -346,6 +359,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
     set(noticeAtom, null)
     set(undoSnapshotAtom, null)
     set(recentlyDeletedOpenAtom, false)
+    composerDirty = false
     editDirty = false
 
     if (seed) {
@@ -405,11 +419,13 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         )
         if (!ok || disposed) return
         clearComposerTimer()
+        composerDirty = false
         set(composerTextAtom, '')
         set(composerSaveStateAtom, 'idle')
         return
       }
       clearComposerTimer()
+      composerDirty = false
       const clamped = clampText(parsed.data.text, MAX_DRAFT_LENGTH)
       set(composerTextAtom, clamped)
       set(composerSaveStateAtom, clamped.length > 0 ? 'saved' : 'idle')
@@ -436,12 +452,20 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         set(draftsAtom, parsed.fallback)
         set(editingIdAtom, null)
         set(copyFailedIdAtom, null)
+        set(undoSnapshotAtom, null)
+        if (read(noticeAtom)?.canUndo) {
+          set(noticeAtom, null)
+        }
         return
       }
       clearEditTimer()
       editDirty = false
       const nextDrafts = parsed.data
       set(draftsAtom, nextDrafts)
+      set(undoSnapshotAtom, null)
+      if (read(noticeAtom)?.canUndo) {
+        set(noticeAtom, null)
+      }
       const currentEditing = read(editingIdAtom)
       if (currentEditing !== null && !nextDrafts.items.some((item) => item.id === currentEditing)) {
         set(editingIdAtom, null)
@@ -470,7 +494,11 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
     }
     // Only mark saved if the text hasn't changed while in flight.
     if (read(composerTextAtom) === text) {
+      composerDirty = false
       set(composerSaveStateAtom, text.length > 0 ? 'saved' : 'idle')
+      if (read(noticeAtom)?.kind === 'parkClearFailed') {
+        set(noticeAtom, null)
+      }
     }
   }
 
@@ -492,30 +520,51 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
    * Flushes any active card edit (collapsing it). If the edited text is empty or whitespace-only,
    * removes the card directly from `items` without adding to `deleted` and without a delete notice.
    */
-  const flushAndCloseEdit = async (skipPersistIfRemoved = false): Promise<DraftsData> => {
+  const flushAndCloseEdit = async (
+    skipPersistIfRemoved = false,
+    keepOpenOnError = false
+  ): Promise<DraftsData> => {
     clearEditTimer()
     const currentId = read(editingIdAtom)
-    let currentDrafts = read(draftsAtom)
+    const prevDrafts = read(draftsAtom)
     if (currentId === null) {
-      return currentDrafts
+      return prevDrafts
     }
 
-    const finished = finishEditDraft(currentDrafts, currentId)
+    const finished = finishEditDraft(prevDrafts, currentId)
     const needsWrite = finished.removedEmpty || editDirty
-    currentDrafts = finished.drafts
+    const nextDrafts = finished.drafts
+
+    if (needsWrite && !skipPersistIfRemoved) {
+      if (keepOpenOnError) {
+        set(editSaveStateAtom, 'saving')
+        const ok = await writeDrafts(nextDrafts)
+        if (disposed) return prevDrafts
+        if (!ok) {
+          set(editSaveStateAtom, 'error')
+          return prevDrafts
+        }
+      } else {
+        set(editingIdAtom, null)
+        set(editSaveStateAtom, 'idle')
+        editDirty = false
+        if (finished.removedEmpty) {
+          set(draftsAtom, nextDrafts)
+        }
+        await writeDrafts(nextDrafts)
+        return nextDrafts
+      }
+    }
 
     set(editingIdAtom, null)
     set(editSaveStateAtom, 'idle')
     editDirty = false
 
     if (finished.removedEmpty) {
-      set(draftsAtom, currentDrafts)
+      set(draftsAtom, nextDrafts)
     }
 
-    if (needsWrite && !skipPersistIfRemoved) {
-      await writeDrafts(currentDrafts)
-    }
-    return currentDrafts
+    return nextDrafts
   }
 
   const controller: PanelController = {
@@ -527,6 +576,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (disposed || read(loadStateAtom) !== 'ready') return
       const clamped = clampText(value, MAX_DRAFT_LENGTH)
       set(composerTextAtom, clamped)
+      composerDirty = true
       set(composerSaveStateAtom, 'saving')
       clearComposerTimer()
       composerTimer = setTimeout(() => {
@@ -546,6 +596,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (!canPark(rawText)) return
 
       clearComposerTimer()
+      clearUndoAndNotice()
       void (async () => {
         const baseDrafts = await flushAndCloseEdit()
         if (disposed) return
@@ -556,13 +607,21 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const draftsOk = await writeDrafts(result.drafts)
         if (disposed) return
         if (!draftsOk) {
-          set(composerSaveStateAtom, 'error')
+          set(undoSnapshotAtom, null)
+          set(noticeAtom, { kind: 'actionError', action: 'park', tone: 'danger', canUndo: false })
+          if (composerDirty && composerTimer === null) {
+            composerTimer = setTimeout(() => {
+              composerTimer = null
+              void persistComposer()
+            }, AUTO_SAVE_DEBOUNCE_MS)
+          }
           return
         }
 
         set(draftsAtom, result.drafts)
         set(composerTextAtom, '')
         set(composerSaveStateAtom, 'idle')
+        composerDirty = false
         set(copyFailedIdAtom, null)
         set(noticeAtom, null)
         set(undoSnapshotAtom, null)
@@ -571,6 +630,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         if (disposed) return
         if (!composeOk) {
           set(composerSaveStateAtom, 'error')
+          set(noticeAtom, { kind: 'parkClearFailed', tone: 'danger', canUndo: false })
         }
       })()
     },
@@ -579,6 +639,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (disposed || read(loadStateAtom) !== 'ready') return
       if (read(editingIdAtom) === id) return
 
+      clearUndoAndNotice()
       void (async () => {
         const latestDrafts = await flushAndCloseEdit()
         if (disposed) return
@@ -594,6 +655,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (disposed || read(loadStateAtom) !== 'ready') return
       if (read(editingIdAtom) !== id) return
 
+      clearUndoAndNotice()
       const clamped = clampText(value, MAX_DRAFT_LENGTH)
       const now = getNow()
       const nextDrafts = editDraft(read(draftsAtom), id, clamped, now)
@@ -609,7 +671,10 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
 
     collapseEdit() {
       if (disposed || read(loadStateAtom) !== 'ready') return
-      void flushAndCloseEdit()
+      if (read(editingIdAtom) !== null) {
+        clearUndoAndNotice()
+      }
+      void flushAndCloseEdit(false, true)
     },
 
     retryEditSave() {
@@ -620,6 +685,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
 
     copyDraft(id: string) {
       if (disposed || read(loadStateAtom) !== 'ready') return
+      clearUndoAndNotice()
       void (async () => {
         const latestDrafts = await flushAndCloseEdit()
         if (disposed) return
@@ -647,7 +713,13 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(nextDrafts)
         if (disposed) return
         if (!saved) {
-          set(composerSaveStateAtom, 'error')
+          set(undoSnapshotAtom, null)
+          set(noticeAtom, {
+            kind: 'actionError',
+            action: 'copyMark',
+            tone: 'danger',
+            canUndo: false
+          })
           return
         }
         set(draftsAtom, nextDrafts)
@@ -663,6 +735,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
 
     confirmManualCopy(id: string) {
       if (disposed || read(loadStateAtom) !== 'ready') return
+      clearUndoAndNotice()
       void (async () => {
         const current = read(draftsAtom)
         const target = current.items.find((item) => item.id === id)
@@ -675,7 +748,13 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(nextDrafts)
         if (disposed) return
         if (!saved) {
-          set(composerSaveStateAtom, 'error')
+          set(undoSnapshotAtom, null)
+          set(noticeAtom, {
+            kind: 'actionError',
+            action: 'copyMark',
+            tone: 'danger',
+            canUndo: false
+          })
           return
         }
         set(draftsAtom, nextDrafts)
@@ -700,11 +779,8 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const currentEditing = read(editingIdAtom)
         let baseDrafts: DraftsData
         if (currentEditing === id) {
-          // Deleting the card currently being edited: close edit without separate write so delete is 1 write.
+          // Deleting the card currently being edited: avoid separate write so delete is 1 write.
           clearEditTimer()
-          editDirty = false
-          set(editingIdAtom, null)
-          set(editSaveStateAtom, 'idle')
           baseDrafts = read(draftsAtom)
         } else {
           baseDrafts = await flushAndCloseEdit()
@@ -718,10 +794,16 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(result.drafts)
         if (disposed) return
         if (!saved) {
-          set(composerSaveStateAtom, 'error')
+          set(undoSnapshotAtom, null)
+          set(noticeAtom, { kind: 'actionError', action: 'delete', tone: 'danger', canUndo: false })
           return
         }
 
+        if (currentEditing === id) {
+          editDirty = false
+          set(editingIdAtom, null)
+          set(editSaveStateAtom, 'idle')
+        }
         set(draftsAtom, result.drafts)
         if (read(copyFailedIdAtom) === id) {
           set(copyFailedIdAtom, null)
@@ -748,7 +830,13 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(result.drafts)
         if (disposed) return
         if (!saved) {
-          set(composerSaveStateAtom, 'error')
+          set(undoSnapshotAtom, null)
+          set(noticeAtom, {
+            kind: 'actionError',
+            action: 'clearCopied',
+            tone: 'danger',
+            canUndo: false
+          })
           return
         }
 
@@ -775,19 +863,19 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (snapshot === null) return
 
       void (async () => {
+        const restored = undoDrafts(snapshot)
+        const saved = await writeDrafts(restored)
+        if (disposed) return
+        if (!saved) {
+          set(undoSnapshotAtom, null)
+          set(noticeAtom, { kind: 'actionError', action: 'undo', tone: 'danger', canUndo: false })
+          return
+        }
         clearEditTimer()
         editDirty = false
         set(editingIdAtom, null)
         set(editSaveStateAtom, 'idle')
         set(copyFailedIdAtom, null)
-
-        const restored = undoDrafts(snapshot)
-        const saved = await writeDrafts(restored)
-        if (disposed) return
-        if (!saved) {
-          set(composerSaveStateAtom, 'error')
-          return
-        }
         set(draftsAtom, restored)
         set(undoSnapshotAtom, null)
         set(noticeAtom, null)
@@ -796,6 +884,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
 
     restore(id: string) {
       if (disposed || read(loadStateAtom) !== 'ready') return
+      clearUndoAndNotice()
       void (async () => {
         const baseDrafts = await flushAndCloseEdit()
         if (disposed) return
@@ -807,7 +896,13 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(result.drafts)
         if (disposed) return
         if (!saved) {
-          set(composerSaveStateAtom, 'error')
+          set(undoSnapshotAtom, null)
+          set(noticeAtom, {
+            kind: 'actionError',
+            action: 'restore',
+            tone: 'danger',
+            canUndo: false
+          })
           return
         }
 
@@ -832,9 +927,29 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
   void loadAll(seed)
 
   const dispose = (): void => {
-    disposed = true
+    const hasPendingComposer = composerTimer !== null
+    const hasPendingEdit = editTimer !== null
     clearComposerTimer()
     clearEditTimer()
+
+    const isReady = read(loadStateAtom) === 'ready'
+    const pendingComposeText =
+      hasPendingComposer && isReady && composerDirty ? read(composerTextAtom) : null
+    const pendingDrafts = hasPendingEdit && isReady && editDirty ? read(draftsAtom) : null
+    const flushNow = fixedNow ?? Date.now()
+
+    disposed = true
+    composerDirty = false
+    editDirty = false
+
+    if (pendingComposeText !== null) {
+      void storage
+        .set(STORAGE_KEY_COMPOSE, toJsonValue(createCompose(pendingComposeText, flushNow)))
+        .catch(() => {})
+    }
+    if (pendingDrafts !== null) {
+      void storage.set(STORAGE_KEY_DRAFTS, toJsonValue(pendingDrafts)).catch(() => {})
+    }
   }
 
   return { controller, dispose }
@@ -992,7 +1107,11 @@ export default function Panel() {
       {loadState === 'ready' ? (
         <Stack gap="md">
           {notice !== null ? (
-            <Callout key="top-notice" tone="neutral">
+            <Callout
+              key="top-notice"
+              tone={notice.tone ?? 'neutral'}
+              {...(notice.tone === 'danger' ? { icon: 'error' as const } : {})}
+            >
               <Row justify="between" align="center" gap="sm" wrap>
                 <Text size="sm">{renderNoticeText(notice, msg)}</Text>
                 {notice.canUndo && undoSnapshot !== null ? (

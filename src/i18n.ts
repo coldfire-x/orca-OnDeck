@@ -1,5 +1,13 @@
 export type Locale = 'zh' | 'en'
 
+export type DraftActionKey =
+  | 'park'
+  | 'copyMark'
+  | 'delete'
+  | 'clearCopied'
+  | 'undo'
+  | 'restore'
+
 export interface Messages {
   readonly locale: Locale
   readonly composerLabel: string
@@ -36,6 +44,9 @@ export interface Messages {
   readonly copiedNotice: (preview: string) => string
   readonly deletedNotice: (preview: string) => string
   readonly clearedNotice: (k: number) => string
+  readonly actionLabels: Readonly<Record<DraftActionKey, string>>
+  readonly actionSaveFailed: (actionName: string) => string
+  readonly parkClearComposeFailedNotice: string
   readonly statusBarText: (n: number) => string
   readonly tooltipWithDrafts: (n: number, latestPreview: string, fallback?: boolean) => string
   readonly tooltipEmpty: (fallback?: boolean) => string
@@ -89,6 +100,16 @@ const ZH_MESSAGES: Messages = {
   copiedNotice: (preview) => `已复制「${preview}」，到输入框按 ⌘V 粘贴。`,
   deletedNotice: (preview) => `已删除「${preview}」。`,
   clearedNotice: (k) => `已清除 ${k} 条已复制的草稿。`,
+  actionLabels: {
+    park: '停放',
+    copyMark: '标记已复制',
+    delete: '删除',
+    clearCopied: '清除已复制',
+    undo: '撤销',
+    restore: '恢复'
+  },
+  actionSaveFailed: (actionName) => `「${actionName}」没保存上，请重试。`,
+  parkClearComposeFailedNotice: '已停放，但输入框未能清空，请重试保存。',
   statusBarText: formatStatusBarText,
   tooltipWithDrafts: (n, latestPreview, fallback = false) =>
     [
@@ -142,6 +163,16 @@ const EN_MESSAGES: Messages = {
   copiedNotice: (preview) => `Copied "${preview}". Press ⌘V in your input box to paste.`,
   deletedNotice: (preview) => `Deleted "${preview}".`,
   clearedNotice: (k) => `Cleared ${k} copied drafts.`,
+  actionLabels: {
+    park: 'Park',
+    copyMark: 'Mark as copied',
+    delete: 'Delete',
+    clearCopied: 'Clear copied',
+    undo: 'Undo',
+    restore: 'Restore'
+  },
+  actionSaveFailed: (actionName) => `Could not save "${actionName}". Please try again.`,
+  parkClearComposeFailedNotice: 'Parked, but could not clear the input box. Retry save.',
   statusBarText: formatStatusBarText,
   tooltipWithDrafts: (n, latestPreview, fallback = false) =>
     [
