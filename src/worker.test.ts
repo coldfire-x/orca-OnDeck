@@ -1316,7 +1316,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
 
 describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
   test('W2-01: manifest declares park, copy, count statusBarItems in order & 3 commands; activate updates all 3 items', async () => {
-    assert.equal(manifest.version, '0.2.0')
+    assert.equal(manifest.version, '0.3.0')
     assert.deepEqual(manifest.capabilities, [{ kind: 'storage:own' }])
     assert.equal(manifest.contributes.statusBarItems.length, 3)
     assert.ok(manifest.contributes.statusBarItems.length <= 8)

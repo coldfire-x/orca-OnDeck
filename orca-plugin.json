@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "on-deck",
   "name": "On Deck",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Park and copy draft messages in Orca.",
   "engines": {
     "orca": ">=1.4.301"
