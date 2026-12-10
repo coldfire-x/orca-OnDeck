@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "on-deck",
   "name": "On Deck",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Park and copy draft messages in Orca.",
   "engines": {
     "orca": ">=1.4.301"
@@ -25,27 +25,9 @@
       {
         "id": "ondeck.open",
         "title": "On Deck: Open"
-      },
-      {
-        "id": "ondeck.parkClipboard",
-        "title": "On Deck: 停放剪贴板"
-      },
-      {
-        "id": "ondeck.copyLatest",
-        "title": "On Deck: 复制最新"
       }
     ],
     "statusBarItems": [
-      {
-        "id": "park",
-        "icon": "download",
-        "command": "ondeck.parkClipboard"
-      },
-      {
-        "id": "copy",
-        "icon": "copy",
-        "command": "ondeck.copyLatest"
-      },
       {
         "id": "count",
         "icon": "edit",

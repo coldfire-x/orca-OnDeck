@@ -61,7 +61,7 @@ import {
   createStrictPanelBridge,
   makePanelBridgeError,
   type StrictPanelBridge
-} from '../strict-panel-bridge'
+} from '../test-support/strict-panel-bridge'
 
 const NOW = 1_760_000_000_000
 const MIN = 60_000

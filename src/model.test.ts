@@ -11,7 +11,6 @@ import {
   IMAGE_UPLOAD_TIMEOUT_MS,
   IMAGE_WRITE_CHUNK_BYTES,
   INBOX_KEY_PREFIX,
-  MAX_CLIPBOARD_BYTES,
   MAX_DELETED_ITEMS,
   MAX_DRAFT_LENGTH,
   MAX_IMAGES_PER_DRAFT,
@@ -23,8 +22,6 @@ import {
   PANEL_SHOWN_WAIT_MS,
   PREVIEW_MAX_CHARS,
   PREVIEW_MAX_LINES,
-  RESULT_MS_OK,
-  RESULT_MS_WARN,
   SCHEMA_VERSION,
   SHA256_REGEX,
   STATUS_BAR_TEXT_MAX_LENGTH,
@@ -55,8 +52,6 @@ import {
   createCompose,
   createEmptyCompose,
   createEmptyDrafts,
-  decidePark,
-  decideParkImages,
   deleteDraft,
   editDraft,
   editDraftImages,
@@ -67,7 +62,6 @@ import {
   fitStatusBarTooltipTitleOnly,
   fitStatusBarUpdate,
   formatImageSize,
-  formatNumber,
   getCardPreview,
   getCopySequence,
   getCopyText,
@@ -791,13 +785,10 @@ describe('On Deck data model (U-01 ~ U-24)', () => {
   })
 })
 
-describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
-  test('v0.2 constants, key helpers, parseUiLocale, and parseInboxOp match technical spec', () => {
+describe('On Deck v0.2+ legacy inbox & UTF-16 data model (U2-04, U2-07 ~ U2-11)', () => {
+  test('constants, key helpers, parseUiLocale, and parseInboxOp match technical spec', () => {
     assert.equal(STORAGE_KEY_UI_LOCALE, 'uiLocale')
     assert.equal(INBOX_KEY_PREFIX, 'inbox.')
-    assert.equal(MAX_CLIPBOARD_BYTES, 1_048_576)
-    assert.equal(RESULT_MS_OK, 3000)
-    assert.equal(RESULT_MS_WARN, 6000)
     assert.equal(OPEN_MISS_MS, 5000)
     assert.equal(PANEL_SHOWN_WAIT_MS, 1500)
     assert.equal(PANEL_HELLO_TIMEOUT_MS, 3000)
@@ -887,7 +878,7 @@ describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
     }
   })
 
-  test('U2-01: decidePark trims trailing whitespace and applyInbox parks idempotently, skipping existing/deleted ids', () => {
+  test('applyInbox parks legacy inbox ops idempotently, skipping existing/deleted ids and ordering by parkedAt', () => {
     let drafts = createEmptyDrafts()
     drafts = parkDraft(drafts, 'older', 1000, 'd-1').drafts
     drafts = parkDraft(drafts, 'newer', 2000, 'd-2').drafts
@@ -897,13 +888,10 @@ describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
       2500
     ).drafts
 
-    const decision = decidePark(drafts, 'abc  \n')
-    assert.deepEqual(decision, { kind: 'park', text: 'abc' })
-
     const at = 3000
     const entry: InboxEntry = {
       key: makeInboxKey(at, 'd-3'),
-      op: { v: 1, op: 'park', id: 'd-3', text: decision.kind === 'park' ? decision.text : '', at }
+      op: { v: 1, op: 'park', id: 'd-3', text: 'abc', at }
     }
 
     const beforeSnapshot = cloneDrafts(drafts)
@@ -947,48 +935,12 @@ describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
     )
   })
 
-  test('U2-02: decidePark returns no_text for empty or whitespace-only clipboard without changing drafts', () => {
-    const drafts = parkDraft(createEmptyDrafts(), 'existing', 1000, 'd-1').drafts
-    const snapshot = cloneDrafts(drafts)
-
-    for (const raw of ['', '   ', '\n\t', ' \r\n\t ']) {
-      assert.deepEqual(decidePark(drafts, raw), { kind: 'no_text' })
-    }
-    assert.deepEqual(drafts, snapshot)
-  })
-
-  test('U2-03: decidePark checks UTF-16 length AFTER stripping trailing whitespace without truncating', () => {
-    const empty = createEmptyDrafts()
-    const exact5000 = 'a'.repeat(MAX_DRAFT_LENGTH)
-    const over5001 = 'a'.repeat(MAX_DRAFT_LENGTH + 1)
-    const exactWithTrailing = `${exact5000}${' '.repeat(100)}\n\t`
-
-    assert.deepEqual(decidePark(empty, exact5000), { kind: 'park', text: exact5000 })
-    assert.deepEqual(decidePark(empty, over5001), {
-      kind: 'too_long',
-      length: MAX_DRAFT_LENGTH + 1,
-      max: MAX_DRAFT_LENGTH
-    })
-    assert.deepEqual(decidePark(empty, exactWithTrailing), { kind: 'park', text: exact5000 })
-  })
-
   test('U2-04: UTF-16 counting for emoji, grapheme-safe clampText on surrogate/ZWJ/combining, and no read-truncation of v0.1.0 items', () => {
-    const empty = createEmptyDrafts()
     const emoji2600 = '😀'.repeat(2600) // 5200 UTF-16 units
     const emoji2500 = '😀'.repeat(2500) // 5000 UTF-16 units
 
     assert.equal(countChars(emoji2600), 5200)
     assert.equal(countChars(emoji2500), 5000)
-
-    assert.deepEqual(decidePark(empty, emoji2600), {
-      kind: 'too_long',
-      length: 5200,
-      max: MAX_DRAFT_LENGTH
-    })
-    assert.deepEqual(decidePark(empty, emoji2500), {
-      kind: 'park',
-      text: emoji2500
-    })
 
     // clampText on 4999 'a' + '😀' + 'x' -> 4999 'a' (no lone surrogate)
     const surr = clampText(`${'a'.repeat(4999)}😀x`)
@@ -1023,50 +975,6 @@ describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
     assert.equal(edited.items[0].text, emoji2500)
     assert.equal(edited.items[0].text.length, 5000)
     assert.equal(hasLoneSurrogate(edited.items[0].text), false)
-  })
-
-  test('U2-05: decidePark detects duplicates in items (ignoring trailing whitespace) but not leading whitespace or deleted', () => {
-    let drafts = createEmptyDrafts()
-    drafts = parkDraft(drafts, 'target draft', 1000, 'id-target').drafts
-    drafts = markCopied(drafts, 'id-target', 1500)
-    drafts = parkDraft(drafts, 'middle', 2000, 'id-mid').drafts
-    drafts = parkDraft(drafts, 'top', 3000, 'id-top').drafts
-    drafts = parkDraft(drafts, 'deleted text', 3500, 'id-del').drafts
-    drafts = deleteDraft(drafts, 'id-del', 4000).drafts
-
-    const before = cloneDrafts(drafts)
-
-    // Exact match with items[2] (which has copiedAt)
-    const exactDup = decidePark(drafts, 'target draft')
-    assert.equal(exactDup.kind, 'duplicate')
-    assert.equal(exactDup.existing.id, 'id-target')
-    assert.equal(exactDup.existing.copiedAt, 1500)
-
-    // Differs only in trailing whitespace -> still duplicate
-    const trailingDup = decidePark(drafts, 'target draft   \n\t ')
-    assert.equal(trailingDup.kind, 'duplicate')
-    assert.equal(trailingDup.existing.id, 'id-target')
-
-    // Original drafts completely unchanged (order and copiedAt preserved)
-    assert.deepEqual(drafts, before)
-    assert.equal(drafts.items[2].id, 'id-target')
-    assert.equal(drafts.items[2].copiedAt, 1500)
-
-    // Differs in leading whitespace -> NOT duplicate, parks normally
-    assert.deepEqual(decidePark(drafts, '  target draft'), { kind: 'park', text: '  target draft' })
-
-    // Matches deleted[0] -> NOT duplicate, parks normally
-    assert.deepEqual(decidePark(drafts, 'deleted text'), { kind: 'park', text: 'deleted text' })
-  })
-
-  test('U2-06: formatNumber adds comma thousands separators independent of locale', () => {
-    assert.equal(formatNumber(0), '0')
-    assert.equal(formatNumber(42), '42')
-    assert.equal(formatNumber(999), '999')
-    assert.equal(formatNumber(1000), '1,000')
-    assert.equal(formatNumber(5000), '5,000')
-    assert.equal(formatNumber(12000), '12,000')
-    assert.equal(formatNumber(1234567), '1,234,567')
   })
 
   test('U2-07: pickLatest selects highest parkedAt (including restored), never highest updatedAt', () => {
@@ -1752,47 +1660,12 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
     assert.equal(formatImageSize(Math.round(12.1 * 1024 * 1024)), '12.1 MB')
   })
 
-  test('U3-11: image duplicate detection (decideParkImages, hasDuplicateImageHash) and applyInbox with images (W3-09)', () => {
+  test('U3-11: hasDuplicateImageHash within a draft and legacy applyInbox with images', () => {
     const imgA = makeImage('a')
-    const imgACloneDifferentId = makeImage('b', { sha256: imgA.sha256 })
     const imgB = makeImage('c')
-    const imgDeletedOnly = makeImage('d')
 
     let drafts = createEmptyDrafts()
-    // Active image-only draft with [imgA]
     drafts = parkDraft(drafts, '', 1000, 'img-only-a', [imgA]).drafts
-    // Active text+image draft with [imgB]
-    drafts = parkDraft(drafts, 'has text', 2000, 'text-and-b', [imgB]).drafts
-    // Deleted image-only draft with [imgDeletedOnly]
-    drafts = parkDraft(drafts, '', 1500, 'del-img', [imgDeletedOnly]).drafts
-    drafts = deleteDraft(drafts, 'del-img', 2500).drafts
-
-    // Same sha256 on image-only item in items -> duplicate
-    const dup = decideParkImages(drafts, [imgACloneDifferentId])
-    assert.equal(dup.kind, 'duplicate')
-    if (dup.kind === 'duplicate') {
-      assert.equal(dup.existing.id, 'img-only-a')
-    }
-
-    // Different set (extra image) -> park
-    const diffSet = decideParkImages(drafts, [imgA, imgB])
-    assert.equal(diffSet.kind, 'park')
-
-    // Multi-image order-independent hash match
-    const withPair = parkDraft(drafts, '', 3000, 'pair', [imgA, imgB]).drafts
-    const pairDup = decideParkImages(withPair, [imgB, imgACloneDifferentId])
-    assert.equal(pairDup.kind, 'duplicate')
-    if (pairDup.kind === 'duplicate') {
-      assert.equal(pairDup.existing.id, 'pair')
-    }
-
-    // Matches deleted image-only item ONLY -> NOT duplicate, parks normally
-    const delMatch = decideParkImages(drafts, [imgDeletedOnly])
-    assert.equal(delMatch.kind, 'park')
-
-    // Matches text+image item -> NOT duplicate (only compares image-only items)
-    const textMatch = decideParkImages(drafts, [imgB])
-    assert.equal(textMatch.kind, 'park')
 
     // hasDuplicateImageHash within a single draft
     assert.equal(hasDuplicateImageHash([imgA], imgA.sha256), true)
@@ -1800,7 +1673,7 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
     assert.equal(hasDuplicateImageHash(undefined, imgA.sha256), false)
     assert.equal(hasDuplicateImageHash([], imgA.sha256), false)
 
-    // W3-09: applyInbox preserves images on park (idempotent) and marks copied on image-only draft
+    // Legacy applyInbox preserves images on park (idempotent) and marks copied on image-only draft
     const inboxEntries: InboxEntry[] = [
       {
         key: makeInboxKey(4000, 'in-img'),

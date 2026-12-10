@@ -6,15 +6,12 @@ export const SCHEMA_VERSION = 1 as const
 export const UI_LOCALE_VERSION = 2 as const
 export const PANEL_HELLO_TIMEOUT_MS = 3000
 export const MAX_DRAFT_LENGTH = 5000
-export const MAX_CLIPBOARD_BYTES = 1048576
 export const MAX_DELETED_ITEMS = 20
 export const COPY_PREVIEW_CHARS = 14
 export const TOOLTIP_PREVIEW_CHARS = 24
 export const PREVIEW_MAX_LINES = 3
 export const PREVIEW_MAX_CHARS = 80
 export const FIRST_LINE_PREVIEW_CHARS = 40
-export const RESULT_MS_OK = 3000
-export const RESULT_MS_WARN = 6000
 export const OPEN_MISS_MS = 5000
 export const PANEL_SHOWN_WAIT_MS = 1500
 export const MAX_IMAGES_PER_DRAFT = 4
@@ -215,16 +212,6 @@ export interface InboxEntry {
   key: string
   op: InboxOp
 }
-
-export type ParkDecision =
-  | { kind: 'no_text' }
-  | { kind: 'too_long'; length: number; max: number }
-  | { kind: 'duplicate'; existing: DraftItem }
-  | { kind: 'park'; text: string }
-
-export type ParkImagesDecision =
-  | { kind: 'duplicate'; existing: DraftItem }
-  | { kind: 'park'; images: DraftImage[] }
 
 export interface ImageAddLimitInput {
   existingCount: number
@@ -1205,42 +1192,6 @@ export function applyInbox(drafts: DraftsData, entries: readonly InboxEntry[]): 
   }
 }
 
-/**
- * Evaluates clipboard text for status-bar parking against the current merged view.
- * Strips ONLY trailing whitespace (same rule as panel), checks UTF-16 length without
- * truncating, and checks for exact duplicates in `view.items` (ignoring `view.deleted`).
- */
-export function decidePark(view: DraftsData, clipboardText: string): ParkDecision {
-  const trimmed = stripTrailingWhitespace(clipboardText)
-  if (trimmed.length === 0) {
-    return { kind: 'no_text' }
-  }
-
-  const length = countChars(trimmed)
-  if (length > MAX_DRAFT_LENGTH) {
-    return { kind: 'too_long', length, max: MAX_DRAFT_LENGTH }
-  }
-
-  const existing = view.items.find((item) => item.text === trimmed)
-  if (existing) {
-    return { kind: 'duplicate', existing: cloneDraftItem(existing) }
-  }
-
-  return { kind: 'park', text: trimmed }
-}
-
-/**
- * Formats an integer/number with comma thousands separators independent of system locale
- * (e.g. `12000` -> `'12,000'`, `5000` -> `'5,000'`).
- */
-export function formatNumber(n: number): string {
-  if (!Number.isFinite(n)) return String(n)
-  const sign = n < 0 ? '-' : ''
-  const [intPart, fracPart] = Math.abs(n).toString().split('.')
-  const withCommas = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-  return fracPart !== undefined ? `${sign}${withCommas}.${fracPart}` : `${sign}${withCommas}`
-}
-
 export function getCopyText(item: DraftItem): string {
   return item.text
 }
@@ -1345,39 +1296,6 @@ export function hasDuplicateImageHash(
 ): boolean {
   if (!images || images.length === 0) return false
   return images.some((img) => img.sha256 === sha256)
-}
-
-function sameImageHashMultiset(a: readonly DraftImage[], b: readonly DraftImage[]): boolean {
-  if (a.length !== b.length || a.length === 0) return false
-  const sortedA = a.map((img) => img.sha256).sort()
-  const sortedB = b.map((img) => img.sha256).sort()
-  for (let i = 0; i < sortedA.length; i += 1) {
-    if (sortedA[i] !== sortedB[i]) return false
-  }
-  return true
-}
-
-/**
- * Evaluates image-only status-bar parking against `view.items` ONLY (never `view.deleted`).
- * Matches an existing image-only item (`item.text === ''`) whose image `sha256` multiset
- * equals the incoming images' `sha256` multiset.
- */
-export function decideParkImages(
-  view: DraftsData,
-  images: readonly DraftImage[]
-): ParkImagesDecision {
-  if (images.length > 0) {
-    const existing = view.items.find(
-      (item) =>
-        item.text === '' &&
-        item.images !== undefined &&
-        sameImageHashMultiset(item.images, images)
-    )
-    if (existing) {
-      return { kind: 'duplicate', existing: cloneDraftItem(existing) }
-    }
-  }
-  return { kind: 'park', images: images.map(cloneDraftImage) }
 }
 
 const utf8Encoder = new TextEncoder()

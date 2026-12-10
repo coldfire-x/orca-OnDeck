@@ -25,11 +25,8 @@ import {
 import manifest from '../orca-plugin.json' with { type: 'json' }
 import * as workerMain from './worker'
 import {
-  CLIP_READ_SCRIPT,
   CLIP_WRITE_SCRIPT,
-  COMMAND_COPY_LATEST,
   COMMAND_OPEN,
-  COMMAND_PARK_CLIPBOARD,
   DEFAULT_PLUGIN_KEY,
   ORCA_OPEN_TIMEOUT_MS,
   OSASCRIPT_MAX_BUFFER_BYTES,
@@ -37,8 +34,6 @@ import {
   OSASCRIPT_TIMEOUT_MS,
   PBCOPY_PATH,
   PBCOPY_TIMEOUT_MS,
-  PBPASTE_PATH,
-  PBPASTE_TIMEOUT_MS,
   createWorker as createRawWorker,
   resolveDefaultScriptsDir,
   resolveOrcaCliPath,
@@ -49,27 +44,21 @@ import {
   type WorkerDeps
 } from './worker'
 import {
-  DRAFTS_BUDGET_BYTES,
   IMAGE_GC_DEBOUNCE_MS,
   IMAGE_GC_GRACE_MS,
   IMAGE_READ_CHUNK_BYTES,
   IMAGE_UPLOAD_TIMEOUT_MS,
   IMAGE_WRITE_CHUNK_BYTES,
-  MAX_CLIPBOARD_BYTES,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_TOTAL_BYTES,
   MAX_THUMB_BYTES,
   OPEN_MISS_MS,
   PANEL_SHOWN_WAIT_MS,
-  RESULT_MS_OK,
-  RESULT_MS_WARN,
   STATUS_BAR_TEXT_MAX_LENGTH,
   STATUS_BAR_TOOLTIP_MAX_LENGTH,
   STATUS_BAR_VALID_ICON_SET,
   STATUS_BAR_VALID_TONE_SET,
-  isInboxKey,
   isValidDraftImage,
-  parseInboxOp,
   type ComposeData,
   type DraftImage,
   type DraftsData,
@@ -266,21 +255,18 @@ const DESKTOP_CLI_PATH = '/Users/xuepengfei/Desktop/Orca.app/Contents/Resources/
 
 const ALLOWED_BINARIES = new Set<string>([
   PBCOPY_PATH,
-  PBPASTE_PATH,
   OSASCRIPT_PATH,
   EXPECTED_CLI_PATH,
   DESKTOP_CLI_PATH
 ])
 
-// Collected across all tests for W2-15 & W2-16 global invariants.
+// Collected across all tests for Y-07 global invariants (ZERO storage writes & strict 3-binary subset).
 const allRecordedCalls: RecordedCall[] = []
 const allSensitiveStrings: string[] = []
 const allWorkerAudits: Array<{
   name: string
   host: MockHost
   externalSetKeys: readonly string[]
-  allowWorkerParkWrites?: boolean
-  allowWorkerCopyWrites?: boolean
   logs: readonly string[]
   refusals: readonly MockHostRefusal[]
 }> = []
@@ -360,8 +346,7 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
 }
 
 function createExecDouble(
-  behaviors: ExecBehavior[] = [{ kind: 'ok' }],
-  options?: { handleOsascriptInQueue?: boolean }
+  behaviors: ExecBehavior[] = [{ kind: 'ok' }]
 ): {
   execFile: ExecFileFn
   calls: RecordedCall[]
@@ -388,18 +373,6 @@ function createExecDouble(
     }
     calls.push(record)
     allRecordedCalls.push(record)
-
-    // By default, clip-read.js returns {"kind":"none"} so text parkClipboard tests fall through to pbpaste cleanly.
-    if (
-      !options?.handleOsascriptInQueue &&
-      file === OSASCRIPT_PATH &&
-      (args[2] ?? '').endsWith(CLIP_READ_SCRIPT)
-    ) {
-      queueMicrotask(() => {
-        callback(null, '{"kind":"none"}', '')
-      })
-      return { stdin: null }
-    }
 
     const behavior = behaviors[Math.min(index, behaviors.length - 1)] ?? { kind: 'ok' }
     index += 1
@@ -483,11 +456,11 @@ function getStatusBarUpdates(host: MockHost): StatusBarUpdateParams[] {
   return host.callsOf('statusBar.update') as StatusBarUpdateParams[]
 }
 
-function getStatusBarUpdatesById(host: MockHost, id: 'park' | 'copy' | 'count'): StatusBarUpdateParams[] {
+function getStatusBarUpdatesById(host: MockHost, id: 'count'): StatusBarUpdateParams[] {
   return getStatusBarUpdates(host).filter((u) => u.id === id)
 }
 
-function getLatestStatusBarById(host: MockHost, id: 'park' | 'copy' | 'count'): StatusBarUpdateParams {
+function getLatestStatusBarById(host: MockHost, id: 'count'): StatusBarUpdateParams {
   const updates = getStatusBarUpdatesById(host, id)
   assert.ok(updates.length > 0, `expected at least one statusBar.update call for "${id}"`)
   return updates[updates.length - 1]
@@ -515,22 +488,8 @@ function toJsonInbox(op: InboxOp): JsonValue {
   return op as unknown as JsonValue
 }
 
-function getInboxEntriesFromStorage(host: MockHost): Array<{ key: string; op: InboxOp }> {
-  const store = host.data().storage
-  const result: Array<{ key: string; op: InboxOp }> = []
-  for (const [key, value] of Object.entries(store)) {
-    if (isInboxKey(key)) {
-      const parsed = parseInboxOp(value)
-      if (parsed) {
-        result.push({ key, op: parsed })
-      }
-    }
-  }
-  return result
-}
-
-const ZH_GROUP_HINT = '群聊房间里打不开，用左边两个按钮'
-const EN_GROUP_HINT = 'Group rooms: use Park or Copy'
+const ZH_GROUP_HINT = '群聊房间里打不开，到工作区或一对一聊天里点'
+const EN_GROUP_HINT = 'Opens in workspaces, 1:1 chats'
 
 describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   test('W-01: copy invokes /usr/bin/pbcopy with empty args, no shell, 3s timeout, exact UTF-8 stdin, returns { ok: true }', async () => {
@@ -831,14 +790,6 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       tone: 'neutral',
       tooltip: `3 条草稿停放中 · 最新：检查 skills 目录的 链接以后把 2612… · ${ZH_GROUP_HINT}`
     })
-    assert.deepEqual(getLatestStatusBarById(hostThree, 'copy'), {
-      id: 'copy',
-      icon: 'copy',
-      text: '复制最新',
-      tone: 'neutral',
-      tooltip:
-        '复制最新一条 · 「检查 skills 目录的 链接以后把 2612…」 · 已复制过 9 分钟前 · 复制后点回输入框，再按 ⌘V'
-    })
     allWorkerAudits.push({
       name: 'W-05:three',
       host: hostThree,
@@ -908,7 +859,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '',
       tone: 'neutral',
-      tooltip: `On Deck · No parked drafts yet · ${EN_GROUP_HINT}`
+      tooltip: `On Deck · No drafts parked · ${EN_GROUP_HINT}`
     })
     allWorkerAudits.push({
       name: 'W-05:read-error',
@@ -1323,7 +1274,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         icon: 'edit',
         text: '',
         tone: 'neutral',
-        tooltip: `On Deck · No parked drafts yet · ${EN_GROUP_HINT}`
+        tooltip: `On Deck · No drafts parked · ${EN_GROUP_HINT}`
       })
       allWorkerAudits.push({
         name: 'W-10:en-empty',
@@ -1338,7 +1289,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     }
   })
 
-  test('W-13: unknown command "ondeck.new" is rejected; default export activates cleanly with 3 v0.2 commands', async () => {
+  test('W-13: unknown and removed commands are rejected; default export activates cleanly with only count status bar item', async () => {
     const clock = new FakeClock()
     const double = createExecDouble([{ kind: 'ok' }])
     const host = mockHost({
@@ -1357,6 +1308,8 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     )
 
     await assert.rejects(() => worker.command('ondeck.new'))
+    await assert.rejects(() => worker.command('ondeck.parkClipboard'))
+    await assert.rejects(() => worker.command('ondeck.copyLatest'))
     assert.equal(double.calls.length, 0)
 
     await worker.command(COMMAND_OPEN)
@@ -1376,11 +1329,15 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     try {
       const defaultHost = mockHost({ capabilities: ['storage:own'] })
       const defaultMounted = await mountWorker(workerMain, { host: defaultHost })
-      assert.equal(getLatestStatusBarById(defaultHost, 'park').id, 'park')
-      assert.equal(getLatestStatusBarById(defaultHost, 'copy').id, 'copy')
-      assert.equal(getLatestStatusBarById(defaultHost, 'count').id, 'count')
+      const updates = getStatusBarUpdates(defaultHost)
+      assert.deepEqual(
+        updates.map((u) => u.id),
+        ['count']
+      )
       assert.equal(getLatestStatusBarById(defaultHost, 'count').text, '')
       await assert.rejects(() => defaultMounted.command('ondeck.new'))
+      await assert.rejects(() => defaultMounted.command('ondeck.parkClipboard'))
+      await assert.rejects(() => defaultMounted.command('ondeck.copyLatest'))
       allWorkerAudits.push({
         name: 'W-13:default-export',
         host: defaultHost,
@@ -1399,28 +1356,22 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   })
 })
 
-describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
-  test('W2-01: manifest declares park, copy, count statusBarItems in order & 3 commands; activate updates all 3 items', async () => {
-    assert.equal(manifest.version, '0.3.1')
+describe('On Deck v0.3.2 worker (Y-06, Y-07, count/open, images, GC, strict host)', () => {
+  test('Y-06: manifest declares ONLY count statusBarItem and ONLY ondeck.open ("On Deck: Open") command; activate updates ONLY count', async () => {
+    assert.equal(manifest.version, '0.3.2')
     assert.deepEqual(manifest.capabilities, [{ kind: 'storage:own' }])
-    assert.equal(manifest.contributes.statusBarItems.length, 3)
-    assert.ok(manifest.contributes.statusBarItems.length <= 8)
+    assert.equal(manifest.contributes.statusBarItems.length, 1)
     assert.deepEqual(
       manifest.contributes.statusBarItems.map((i) => ({
         id: i.id,
         icon: i.icon,
         command: i.command
       })),
-      [
-        { id: 'park', icon: 'download', command: COMMAND_PARK_CLIPBOARD },
-        { id: 'copy', icon: 'copy', command: COMMAND_COPY_LATEST },
-        { id: 'count', icon: 'edit', command: COMMAND_OPEN }
-      ]
+      [{ id: 'count', icon: 'edit', command: COMMAND_OPEN }]
     )
-    assert.deepEqual(
-      manifest.contributes.commands.map((c) => c.id),
-      [COMMAND_OPEN, COMMAND_PARK_CLIPBOARD, COMMAND_COPY_LATEST]
-    )
+    assert.deepEqual(manifest.contributes.commands, [
+      { id: COMMAND_OPEN, title: 'On Deck: Open' }
+    ])
 
     const clock = new FakeClock()
     const host = mockHost({
@@ -1441,23 +1392,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const initialUpdates = getStatusBarUpdates(host)
     assert.deepEqual(
       initialUpdates.map((u) => u.id),
-      ['park', 'copy', 'count']
+      ['count']
     )
     assert.deepEqual(initialUpdates[0], {
-      id: 'park',
-      icon: 'download',
-      text: '停放剪贴板',
-      tone: 'neutral',
-      tooltip: '停放剪贴板里的文字 · 先 ⌘A ⌘X 剪切，再点这里'
-    })
-    assert.deepEqual(initialUpdates[1], {
-      id: 'copy',
-      icon: 'copy',
-      text: '复制最新',
-      tone: 'neutral',
-      tooltip: '复制最新一条 · 还没有停放的草稿'
-    })
-    assert.deepEqual(initialUpdates[2], {
       id: 'count',
       icon: 'edit',
       text: '',
@@ -1465,8 +1402,11 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       tooltip: `On Deck · 还没有停放的草稿 · ${ZH_GROUP_HINT}`
     })
 
+    await assert.rejects(() => worker.command('ondeck.parkClipboard'))
+    await assert.rejects(() => worker.command('ondeck.copyLatest'))
+
     allWorkerAudits.push({
-      name: 'W2-01',
+      name: 'Y-06',
       host,
       externalSetKeys: [],
       logs: [...worker.logs],
@@ -1475,921 +1415,19 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.deactivate()
   })
 
-  test('W2-02: parkClipboard runs pbpaste with exact args/env/limits, writes 1 inbox park op, never touches drafts or pbcopy, updates park & count', async () => {
-    const clock = new FakeClock(new Date(2026, 11, 10, 14, 2, 0).getTime())
-    const double = createExecDouble([{ kind: 'ok', stdout: '中文 😀\n第二行  ' }])
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        getEnv: () => ({ PATH: '/usr/bin', LANG: 'C', LC_CTYPE: 'POSIX' }),
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-
-    assert.equal(double.calls.length, 2)
-    assert.equal(double.calls[0].file, OSASCRIPT_PATH)
-    assert.equal(double.calls[0].args[0], '-l')
-    assert.equal(double.calls[0].args[1], 'JavaScript')
-    assert.equal(double.calls[0].args[2].endsWith(`/scripts/${CLIP_READ_SCRIPT}`), true)
-    assert.equal(double.calls[0].args[3].startsWith(`${currentTestImagesDir}/`), true)
-
-    const call = double.calls[1]
-    assert.equal(call.file, PBPASTE_PATH)
-    assert.deepEqual(call.args, ['-Prefer', 'txt'])
-    assert.equal(call.options.timeout, PBPASTE_TIMEOUT_MS)
-    assert.equal(call.options.maxBuffer, MAX_CLIPBOARD_BYTES)
-    assert.equal(call.options.encoding, 'utf8')
-    assert.equal(call.options.env?.LANG, 'en_US.UTF-8')
-    assert.equal(call.options.env?.LC_CTYPE, 'UTF-8')
-    assert.equal('shell' in (call.options as Record<string, unknown>), false)
-
-    // Never called pbcopy, never wrote drafts
-    assert.equal(
-      double.calls.some((c) => c.file === PBCOPY_PATH),
-      false
-    )
-    assert.equal('drafts' in host.data().storage, false)
-
-    const inboxEntries = getInboxEntriesFromStorage(host)
-    assert.equal(inboxEntries.length, 1)
-    const [{ key, op }] = inboxEntries
-    assert.equal(key.startsWith(`inbox.${clock.now()}-`), true)
-    assert.equal(op.v, 1)
-    assert.equal(op.op, 'park')
-    assert.equal(op.text, '中文 😀\n第二行')
-    assert.equal(op.at, clock.now())
-    assert.ok(op.id.length > 0)
-
-    const parkItem = getLatestStatusBarById(host, 'park')
-    assert.equal(parkItem.icon, 'check')
-    assert.equal(parkItem.text, '已停放')
-    assert.equal(parkItem.tone, 'success')
-    assert.equal(
-      lastTooltipSegment(parkItem.tooltip),
-      '上次 14:02：已停放「中文 😀 第二行」。点回输入框继续打字'
-    )
-
-    const countItem = getLatestStatusBarById(host, 'count')
-    assert.equal(countItem.text, '1 on deck')
-    assert.equal(countItem.tooltip?.includes('最新：中文 😀 第二行'), true)
-
-    const copyItem = getLatestStatusBarById(host, 'copy')
-    assert.equal(copyItem.tooltip?.includes('「中文 😀 第二行」'), true)
-
-    allWorkerAudits.push({
-      name: 'W2-02',
-      host,
-      externalSetKeys: [],
-      allowWorkerParkWrites: true,
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-  })
-
-  test('W2-03: parkClipboard shows warning "没有文字" and writes nothing for empty, whitespace-only, or image (empty stdout exit 0)', async () => {
-    const inputs = [
-      { label: 'empty', stdout: '' },
-      { label: 'whitespace', stdout: '  \n\t  ' },
-      { label: 'image-empty-exit-0', stdout: '' }
-    ]
-
-    for (const tc of inputs) {
-      const clock = new FakeClock(new Date(2026, 11, 10, 14, 5, 0).getTime())
-      const double = createExecDouble([{ kind: 'ok', stdout: tc.stdout }])
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-
-      assert.deepEqual(
-        host.data().storage,
-        { uiLocale: ZH_UI_LOCALE },
-        `case ${tc.label} must not write storage`
-      )
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'warning')
-      assert.equal(parkItem.text, '没有文字')
-      assert.equal(parkItem.tone, 'warning')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 14:05：剪贴板里没有文字（空的，或是图片、文件），没有停放'
-      )
-
-      allWorkerAudits.push({
-        name: `W2-03:${tc.label}`,
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
-  test('W2-04: parkClipboard rejects 12,000-char clipboard without truncating or writing, shows formatted count and max', async () => {
-    const clock = new FakeClock(new Date(2026, 11, 10, 14, 8, 0).getTime())
-    const hugeText = '字'.repeat(12000)
-    const double = createExecDouble([{ kind: 'ok', stdout: hugeText }])
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-
-    assert.deepEqual(host.data().storage, { uiLocale: ZH_UI_LOCALE })
-    const parkItem = getLatestStatusBarById(host, 'park')
-    assert.equal(parkItem.icon, 'warning')
-    assert.equal(parkItem.text, '太长了')
-    assert.equal(parkItem.tone, 'warning')
-    const lastLine = lastTooltipSegment(parkItem.tooltip)
-    assert.equal(lastLine.includes('12,000'), true)
-    assert.equal(lastLine.includes('5,000'), true)
-    assert.equal(lastLine.includes('剪贴板没动'), true)
-    assert.equal(
-      lastLine,
-      '上次 14:08：剪贴板有 12,000 字，草稿最多 5,000 字；没有停放，剪贴板没动'
-    )
-
-    allWorkerAudits.push({
-      name: 'W2-04',
-      host,
-      externalSetKeys: [],
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-  })
-
-  test('W2-05: parkClipboard handles maxBuffer (>1 MB) as warning "太长了", and timeout/non-zero/ENOENT as danger "停放失败" with code-only logs', async () => {
-    const secretClip = 'SECRET_CLIPBOARD_LEAK_GUARD_XYZ'
-    allSensitiveStrings.push(secretClip)
-
-    // 1) maxBuffer exceeded
-    const clockMax = new FakeClock(new Date(2026, 11, 10, 14, 9, 0).getTime())
-    const doubleMax = createExecDouble([
-      {
-        kind: 'error',
-        error: {
-          code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
-          message: `stdout maxBuffer exceeded: ${secretClip}`
-        },
-        stdout: secretClip
-      }
-    ])
-    const hostMax = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE }
-    })
-    const workerMax = await mountWorker(
-      createWorker({
-        execFile: doubleMax.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        now: clockMax.now,
-        setTimeout: clockMax.setTimeout,
-        clearTimeout: clockMax.clearTimeout
-      }),
-      { host: hostMax }
-    )
-    await workerMax.command(COMMAND_PARK_CLIPBOARD)
-    assert.deepEqual(hostMax.data().storage, { uiLocale: ZH_UI_LOCALE })
-    const parkMax = getLatestStatusBarById(hostMax, 'park')
-    assert.equal(parkMax.icon, 'warning')
-    assert.equal(parkMax.text, '太长了')
-    assert.equal(parkMax.tone, 'warning')
-    assert.equal(
-      lastTooltipSegment(parkMax.tooltip),
-      '上次 14:09：剪贴板超过 1 MB，草稿最多 5,000 字；没有停放，剪贴板没动'
-    )
-    assert.equal(workerMax.logs.length, 1)
-    assert.match(workerMax.logs[0], /ERR_CHILD_PROCESS_STDIO_MAXBUFFER/)
-    assert.equal(workerMax.logs[0].includes(secretClip), false)
-
-    allWorkerAudits.push({
-      name: 'W2-05:maxBuffer',
-      host: hostMax,
-      externalSetKeys: [],
-      logs: [...workerMax.logs],
-      refusals: [...workerMax.refusals]
-    })
-    await workerMax.deactivate()
-
-    // 2) timeout, non-zero, ENOENT -> danger 停放失败
-    const errCases: Array<{ label: string; error: ExecFileError; pattern: RegExp }> = [
-      {
-        label: 'timeout',
-        error: { killed: true, signal: 'SIGTERM', code: null, message: secretClip },
-        pattern: /timeout/
-      },
-      { label: 'exit-1', error: { code: 1, message: secretClip }, pattern: /code=1/ },
-      { label: 'ENOENT', error: { code: 'ENOENT', message: secretClip }, pattern: /code=ENOENT/ }
-    ]
-
-    for (const tc of errCases) {
-      const clock = new FakeClock(new Date(2026, 11, 10, 14, 10, 0).getTime())
-      const double = createExecDouble([{ kind: 'error', error: tc.error, stdout: secretClip }])
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.deepEqual(
-        host.data().storage,
-        { uiLocale: ZH_UI_LOCALE },
-        `case ${tc.label} must not write storage`
-      )
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'warning')
-      assert.equal(parkItem.text, '停放失败')
-      assert.equal(parkItem.tone, 'danger')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 14:10：没读到剪贴板。剪贴板里的文字还在，可以再点一次'
-      )
-      assert.equal(worker.logs.length, 1)
-      assert.match(worker.logs[0], tc.pattern)
-      assert.equal(worker.logs[0].includes(secretClip), false)
-
-      allWorkerAudits.push({
-        name: `W2-05:${tc.label}`,
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
-  test('W2-06: parkClipboard detects duplicates against items[1], unmerged inbox park op, and rapid double-click via command queue', async () => {
-    const baseNow = new Date(2026, 11, 10, 14, 15, 0).getTime()
-
-    // 1) Duplicate against items[1] (which has copiedAt); position & copiedAt untouched
-    const clock1 = new FakeClock(baseNow)
-    const initialDrafts: DraftsData = {
-      v: 1,
-      items: [
-        { id: 'd1', text: '最新一条草稿', parkedAt: baseNow - 60_000, updatedAt: baseNow - 60_000 },
-        {
-          id: 'd2',
-          text: '已经在列表里的草稿',
-          parkedAt: baseNow - 9 * 60_000,
-          updatedAt: baseNow - 9 * 60_000,
-          copiedAt: baseNow - 3 * 60_000
-        }
-      ],
-      deleted: []
-    }
-    const double1 = createExecDouble([{ kind: 'ok', stdout: '已经在列表里的草稿   \n' }])
-    const host1 = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE, drafts: toJsonDrafts(initialDrafts) }
-    })
-    const worker1 = await mountWorker(
-      createWorker({
-        execFile: double1.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        now: clock1.now,
-        setTimeout: clock1.setTimeout,
-        clearTimeout: clock1.clearTimeout
-      }),
-      { host: host1 }
-    )
-
-    await worker1.command(COMMAND_PARK_CLIPBOARD)
-    assert.deepEqual(host1.data().storage, {
-      uiLocale: ZH_UI_LOCALE,
-      drafts: toJsonDrafts(initialDrafts)
-    })
-    const park1 = getLatestStatusBarById(host1, 'park')
-    assert.equal(park1.icon, 'check')
-    assert.equal(park1.text, '已停放过')
-    assert.equal(park1.tone, 'neutral')
-    assert.equal(
-      lastTooltipSegment(park1.tooltip),
-      '上次 14:15：这段已经在 On Deck 里了（9 分钟前停放），没有重复添加'
-    )
-
-    allWorkerAudits.push({
-      name: 'W2-06:items-dup',
-      host: host1,
-      externalSetKeys: [],
-      logs: [...worker1.logs],
-      refusals: [...worker1.refusals]
-    })
-    await worker1.deactivate()
-
-    // 2) Duplicate against an unmerged inbox park record
-    const clock2 = new FakeClock(baseNow)
-    const unmergedPark: InboxOp = {
-      v: 1,
-      op: 'park',
-      id: 'w-unmerged-1',
-      text: '还没合并的草稿',
-      at: baseNow - 2 * 60_000
-    }
-    const double2 = createExecDouble([{ kind: 'ok', stdout: '还没合并的草稿' }])
-    const host2 = mockHost({
-      capabilities: ['storage:own'],
-      storage: {
-        uiLocale: ZH_UI_LOCALE,
-        [`inbox.${unmergedPark.at}-${unmergedPark.id}`]: toJsonInbox(unmergedPark)
-      }
-    })
-    const worker2 = await mountWorker(
-      createWorker({
-        execFile: double2.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
-        now: clock2.now,
-        setTimeout: clock2.setTimeout,
-        clearTimeout: clock2.clearTimeout
-      }),
-      { host: host2 }
-    )
-
-    await worker2.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getInboxEntriesFromStorage(host2).length, 1)
-    const park2 = getLatestStatusBarById(host2, 'park')
-    assert.equal(park2.text, '已停放过')
-    assert.equal(park2.tone, 'neutral')
-    assert.equal(
-      lastTooltipSegment(park2.tooltip),
-      '上次 14:15：这段已经在 On Deck 里了（2 分钟前停放），没有重复添加'
-    )
-
-    allWorkerAudits.push({
-      name: 'W2-06:inbox-dup',
-      host: host2,
-      externalSetKeys: [],
-      logs: [...worker2.logs],
-      refusals: [...worker2.refusals]
-    })
-    await worker2.deactivate()
-
-    // 3) Rapid double-click serialized by command queue -> 2nd sees 1st's inbox key, only 1 park key written
-    const clock3 = new FakeClock(baseNow)
-    const double3 = createExecDouble([
-      { kind: 'deferred', resolveWith: { stdout: '快速连点同一段文字' } },
-      { kind: 'ok', stdout: '快速连点同一段文字' }
-    ])
-    const host3 = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE }
-    })
-    const worker3 = await mountWorker(
-      createWorker({
-        execFile: double3.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
-        now: clock3.now,
-        setTimeout: clock3.setTimeout,
-        clearTimeout: clock3.clearTimeout
-      }),
-      { host: host3 }
-    )
-
-    const p1 = worker3.command(COMMAND_PARK_CLIPBOARD)
-    const p2 = worker3.command(COMMAND_PARK_CLIPBOARD)
-    for (let i = 0; i < 40; i += 1) {
-      if (double3.calls.some((c) => c.file === PBPASTE_PATH)) break
-      await new Promise<void>((resolve) => setTimeout(resolve, 2))
-    }
-
-    // Only 1st pbpaste has been invoked so far (2nd is queued behind 1st!)
-    assert.equal(
-      double3.calls.filter((c) => c.file === PBPASTE_PATH).length,
-      1
-    )
-    double3.releaseDeferred(0)
-    await Promise.all([p1, p2])
-
-    assert.equal(
-      double3.calls.filter((c) => c.file === PBPASTE_PATH).length,
-      2
-    )
-    const entries3 = getInboxEntriesFromStorage(host3)
-    assert.equal(entries3.length, 1)
-    assert.equal(entries3[0].op.op, 'park')
-    assert.equal(entries3[0].op.text, '快速连点同一段文字')
-    assert.equal(getLatestStatusBarById(host3, 'park').text, '已停放过')
-    assert.equal(getLatestStatusBarById(host3, 'park').tone, 'neutral')
-    assert.equal(getLatestStatusBarById(host3, 'count').text, '1 on deck')
-
-    allWorkerAudits.push({
-      name: 'W2-06:rapid-double-click',
-      host: host3,
-      externalSetKeys: [],
-      allowWorkerParkWrites: true,
-      logs: [...worker3.logs],
-      refusals: [...worker3.refusals]
-    })
-    await worker3.deactivate()
-  })
-
-  test('W2-07: parkClipboard shows danger "停放失败" when storage.set fails, and succeeds cleanly on retry with 1 park key', async () => {
-    const clock = new FakeClock(new Date(2026, 11, 10, 14, 18, 0).getTime())
-    const secretText = '重试停放草稿_SECRET_RETRY'
-    allSensitiveStrings.push(secretText)
-    let failFirstSet = true
-    const backing = new Map<string, JsonValue>([['uiLocale', ZH_UI_LOCALE]])
-
-    const double = createExecDouble([
-      { kind: 'ok', stdout: secretText },
-      { kind: 'ok', stdout: secretText }
-    ])
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      results: {
-        'storage.keys': () => ({ keys: [...backing.keys()] }),
-        'storage.get': (params: unknown) => {
-          const key = (params as { key: string }).key
-          return { value: backing.has(key) ? backing.get(key)! : null }
-        },
-        'storage.set': (params: unknown) => {
-          if (failFirstSet) {
-            failFirstSet = false
-            throw hostError('unavailable', 'storage temporarily offline')
-          }
-          const { key, value } = params as { key: string; value: JsonValue }
-          backing.set(key, value)
-          return { ok: true }
-        }
-      }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    // 1st click -> storage.set fails
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.deepEqual([...backing.keys()], ['uiLocale'])
-    const failedPark = getLatestStatusBarById(host, 'park')
-    assert.equal(failedPark.icon, 'warning')
-    assert.equal(failedPark.text, '停放失败')
-    assert.equal(failedPark.tone, 'danger')
-    assert.equal(
-      lastTooltipSegment(failedPark.tooltip),
-      '上次 14:18：没存上。剪贴板里的文字还在，可以再点一次'
-    )
-    assert.equal(worker.logs.join('\n').includes(secretText), false)
-
-    // 2nd click -> succeeds, exactly 1 park key
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    const inboxKeysAfter = [...backing.keys()].filter(isInboxKey)
-    assert.equal(inboxKeysAfter.length, 1)
-    const [storedKey] = inboxKeysAfter
-    assert.equal(isInboxKey(storedKey), true)
-    const parsed = parseInboxOp(backing.get(storedKey))
-    assert.ok(parsed && parsed.op === 'park' && parsed.text === secretText)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'success')
-    assert.equal(getLatestStatusBarById(host, 'count').text, '1 on deck')
-
-    allWorkerAudits.push({
-      name: 'W2-07',
-      host,
-      externalSetKeys: [],
-      allowWorkerParkWrites: true,
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-  })
-
-  test('W2-08: copyLatest copies latest draft (including unmerged inbox park), writes copied op, and deletes older copied key for same id on repeat click', async () => {
-    const baseNow = new Date(2026, 11, 10, 14, 20, 0).getTime()
-    const clock = new FakeClock(baseNow)
-    const existingDrafts: DraftsData = {
-      v: 1,
-      items: [
-        { id: 'd1', text: '较早草稿 1', parkedAt: baseNow - 300_000, updatedAt: baseNow - 300_000 },
-        { id: 'd2', text: '较早草稿 2', parkedAt: baseNow - 200_000, updatedAt: baseNow - 10_000 }
-      ],
-      deleted: []
-    }
-    const latestUnmerged: InboxOp = {
-      v: 1,
-      op: 'park',
-      id: 'w-newest',
-      text: '最新未合并草稿\n第二行 🚀',
-      at: baseNow - 60_000
-    }
-    const unmergedParkKey = `inbox.${latestUnmerged.at}-${latestUnmerged.id}`
-
+  test('W2-12: fake clock restores count open-missed warning at 5.0s using latest storage and resets cleanly on repeat open', async () => {
+    const clock = new FakeClock(new Date(2026, 11, 10, 14, 35, 0).getTime())
     const double = createExecDouble([{ kind: 'ok' }, { kind: 'ok' }])
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      storage: {
-        uiLocale: ZH_UI_LOCALE,
-        drafts: toJsonDrafts(existingDrafts),
-        [unmergedParkKey]: toJsonInbox(latestUnmerged),
-        'inbox.corrupt-entry': { v: 99, op: 'bad' }
-      }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    // 1st click
-    await worker.command(COMMAND_COPY_LATEST)
-    assert.equal(double.calls.length, 1)
-    assert.equal(double.calls[0].file, PBCOPY_PATH)
-    assert.equal(double.calls[0].stdinText, '最新未合并草稿\n第二行 🚀')
-
-    const entriesAfter1 = getInboxEntriesFromStorage(host)
-    const copiedAfter1 = entriesAfter1.filter((e) => e.op.op === 'copied')
-    assert.equal(copiedAfter1.length, 1)
-    assert.equal(copiedAfter1[0].op.id, 'w-newest')
-    assert.equal(copiedAfter1[0].op.text, '最新未合并草稿\n第二行 🚀')
-    assert.equal(copiedAfter1[0].op.at, baseNow)
-    const firstCopiedKey = copiedAfter1[0].key
-
-    const copyItem1 = getLatestStatusBarById(host, 'copy')
-    assert.equal(copyItem1.icon, 'check')
-    assert.equal(copyItem1.text, '已复制')
-    assert.equal(copyItem1.tone, 'success')
-    assert.equal(
-      lastTooltipSegment(copyItem1.tooltip),
-      '上次 14:20：已复制「最新未合并草稿 第二行 🚀」。先点回输入框，再按 ⌘V'
-    )
-
-    // 2nd click (1s later) -> copies same draft, writes new copied key, deletes old copied key
-    await clock.advance(1000)
-    await worker.command(COMMAND_COPY_LATEST)
-    assert.equal(double.calls.length, 2)
-    assert.equal(double.calls[1].stdinText, '最新未合并草稿\n第二行 🚀')
-
-    const entriesAfter2 = getInboxEntriesFromStorage(host)
-    // Original unmerged park key MUST STILL exist; only 1 copied key for w-newest remains!
-    assert.equal(
-      entriesAfter2.some((e) => e.key === unmergedParkKey),
-      true
-    )
-    const copiedAfter2 = entriesAfter2.filter((e) => e.op.op === 'copied' && e.op.id === 'w-newest')
-    assert.equal(copiedAfter2.length, 1)
-    assert.notEqual(copiedAfter2[0].key, firstCopiedKey)
-    assert.equal(copiedAfter2[0].op.at, baseNow + 1000)
-    // Malformed inbox.* entry is silently ignored and never deleted
-    assert.deepEqual(host.data().storage['inbox.corrupt-entry'], { v: 99, op: 'bad' })
-
-    allWorkerAudits.push({
-      name: 'W2-08',
-      host,
-      externalSetKeys: [],
-      allowWorkerCopyWrites: true,
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-  })
-
-  test('W2-09: copyLatest with no parked drafts (even if deleted has items) does not call pbcopy and shows neutral "没有草稿"', async () => {
-    const clock = new FakeClock(new Date(2026, 11, 10, 14, 22, 0).getTime())
-    const double = createExecDouble([{ kind: 'ok' }])
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: {
         uiLocale: ZH_UI_LOCALE,
         drafts: toJsonDrafts({
           v: 1,
-          items: [],
-          deleted: [{ id: 'del-1', text: '已删除不该被复制', parkedAt: 100, deletedAt: 200 }]
+          items: [{ id: 'd-1', text: '定时恢复测试草稿', parkedAt: 1000, updatedAt: 1000 }],
+          deleted: []
         })
       }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    await worker.command(COMMAND_COPY_LATEST)
-    assert.equal(double.calls.length, 0)
-    assert.equal(getInboxEntriesFromStorage(host).length, 0)
-
-    const copyItem = getLatestStatusBarById(host, 'copy')
-    assert.equal(copyItem.icon, 'info')
-    assert.equal(copyItem.text, '没有草稿')
-    assert.equal(copyItem.tone, 'neutral')
-    const segments = copyItem.tooltip?.split(' · ') ?? []
-    assert.equal(segments[1], '还没有停放的草稿')
-    assert.equal(lastTooltipSegment(copyItem.tooltip), '上次 14:22：还没有停放的草稿，没有复制')
-
-    allWorkerAudits.push({
-      name: 'W2-09',
-      host,
-      externalSetKeys: [],
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-  })
-
-  test('W2-10: copyLatest shows danger "复制失败" and writes nothing on pbcopy exit 1, timeout, drafts read error, and corrupt/null drafts', async () => {
-    const validDrafts = toJsonDrafts({
-      v: 1,
-      items: [{ id: 'd1', text: '测试复制失败', parkedAt: 100, updatedAt: 100 }],
-      deleted: []
-    })
-
-    const expectedLast =
-      '上次 14:25：没能写进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，在面板里手动复制'
-
-    const scenarios: Array<{
-      label: string
-      host: MockHost
-      double: ReturnType<typeof createExecDouble>
-      expectPbcopyCalls: number
-    }> = [
-      {
-        label: 'pbcopy-exit-1',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          storage: { uiLocale: ZH_UI_LOCALE, drafts: validDrafts }
-        }),
-        double: createExecDouble([{ kind: 'error', error: { code: 1 } }]),
-        expectPbcopyCalls: 1
-      },
-      {
-        label: 'pbcopy-timeout',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          storage: { uiLocale: ZH_UI_LOCALE, drafts: validDrafts }
-        }),
-        double: createExecDouble([
-          { kind: 'error', error: { killed: true, signal: 'SIGTERM', code: null } }
-        ]),
-        expectPbcopyCalls: 1
-      },
-      {
-        label: 'drafts-read-error',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          results: {
-            'storage.get': (params: unknown) => {
-              if ((params as { key?: string })?.key === 'uiLocale') {
-                return { value: ZH_UI_LOCALE }
-              }
-              throw hostError('unavailable', 'read fail')
-            }
-          }
-        }),
-        double: createExecDouble([{ kind: 'ok' }]),
-        expectPbcopyCalls: 0
-      },
-      {
-        label: 'drafts-corrupt',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          storage: { uiLocale: ZH_UI_LOCALE, drafts: { v: 99, broken: true } }
-        }),
-        double: createExecDouble([{ kind: 'ok' }]),
-        expectPbcopyCalls: 0
-      },
-      {
-        label: 'drafts-stored-null',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          storage: { uiLocale: ZH_UI_LOCALE, drafts: null }
-        }),
-        double: createExecDouble([{ kind: 'ok' }]),
-        expectPbcopyCalls: 0
-      }
-    ]
-
-    for (const sc of scenarios) {
-      const clock = new FakeClock(new Date(2026, 11, 10, 14, 25, 0).getTime())
-      const worker = await mountWorker(
-        createWorker({
-          execFile: sc.double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          getSystemLocale: () => 'zh-CN',
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host: sc.host }
-      )
-
-      await worker.command(COMMAND_COPY_LATEST)
-      assert.equal(sc.double.calls.length, sc.expectPbcopyCalls, `scenario=${sc.label}`)
-      assert.equal(sc.host.callsOf('storage.set').length, 0, `scenario=${sc.label} must not write`)
-      assert.equal(sc.host.callsOf('storage.delete').length, 0, `scenario=${sc.label} must not delete`)
-
-      const copyItem = getLatestStatusBarById(sc.host, 'copy')
-      assert.equal(copyItem.icon, 'warning')
-      assert.equal(copyItem.text, '复制失败')
-      assert.equal(copyItem.tone, 'danger')
-      assert.equal(lastTooltipSegment(copyItem.tooltip), expectedLast)
-
-      allWorkerAudits.push({
-        name: `W2-10:${sc.label}`,
-        host: sc.host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // Also verify parkClipboard writes nothing on corrupt / stored-null / read-error drafts
-    for (const bad of [
-      {
-        label: 'corrupt',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          storage: { uiLocale: ZH_UI_LOCALE, drafts: { v: 9 } }
-        })
-      },
-      {
-        label: 'null',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          storage: { uiLocale: ZH_UI_LOCALE, drafts: null }
-        })
-      },
-      {
-        label: 'read-error',
-        host: mockHost({
-          capabilities: ['storage:own'],
-          results: {
-            'storage.get': (params: unknown) => {
-              if ((params as { key?: string })?.key === 'uiLocale') {
-                return { value: ZH_UI_LOCALE }
-              }
-              throw hostError('unavailable', 'read fail')
-            }
-          }
-        })
-      }
-    ]) {
-      const clock = new FakeClock(new Date(2026, 11, 10, 14, 26, 0).getTime())
-      const double = createExecDouble([{ kind: 'ok', stdout: 'should not park' }])
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          getSystemLocale: () => 'zh-CN',
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host: bad.host }
-      )
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(double.calls.length, 0, `park on ${bad.label} must abort before pbpaste`)
-      assert.equal(bad.host.callsOf('storage.set').length, 0)
-      assert.equal(getLatestStatusBarById(bad.host, 'park').text, '停放失败')
-      assert.equal(getLatestStatusBarById(bad.host, 'park').tone, 'danger')
-      allWorkerAudits.push({
-        name: `W2-10:park-${bad.label}`,
-        host: bad.host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
-  test('W2-11: when pbcopy succeeds but writing copied inbox op fails, shows green "已复制", logs exactly 1 copied_mark_failed, does not retry pbcopy', async () => {
-    const clock = new FakeClock(new Date(2026, 11, 10, 14, 30, 0).getTime())
-    const secretDraft = 'PRIV_DRAFT_COPY_MARK_FAIL_42'
-    allSensitiveStrings.push(secretDraft)
-
-    const draftsData: DraftsData = {
-      v: 1,
-      items: [{ id: 'd1', text: secretDraft, parkedAt: 100, updatedAt: 100 }],
-      deleted: []
-    }
-    const double = createExecDouble([{ kind: 'ok' }])
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE, drafts: toJsonDrafts(draftsData) },
-      results: {
-        'storage.set': () => {
-          throw hostError('unavailable', 'write failed')
-        }
-      }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    await worker.command(COMMAND_COPY_LATEST)
-
-    assert.equal(double.calls.length, 1)
-    assert.equal(double.calls[0].file, PBCOPY_PATH)
-    assert.equal(double.calls[0].stdinText, secretDraft)
-
-    const copyItem = getLatestStatusBarById(host, 'copy')
-    assert.equal(copyItem.icon, 'check')
-    assert.equal(copyItem.text, '已复制')
-    assert.equal(copyItem.tone, 'success')
-    // No copied badge yet on the preview segment because copied op failed to write
-    const previewSeg = copyItem.tooltip?.split(' · ')[1] ?? ''
-    assert.equal(previewSeg.includes('已复制过'), false)
-
-    const markFailLogs = worker.logs.filter((l) => l.includes('copied_mark_failed'))
-    assert.equal(markFailLogs.length, 1)
-    assert.equal(worker.logs.join('\n').includes(secretDraft), false)
-
-    allWorkerAudits.push({
-      name: 'W2-11',
-      host,
-      externalSetKeys: [],
-      allowWorkerCopyWrites: true,
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-  })
-
-  test('W2-12: fake clock restores ok result at 3.0s, warn/danger at 6.0s, and open-missed at 5.0s using latest storage', async () => {
-    const clock = new FakeClock(new Date(2026, 11, 10, 14, 35, 0).getTime())
-    const double = createExecDouble([
-      { kind: 'ok', stdout: '定时恢复测试草稿' }, // park ok (3s)
-      { kind: 'ok', stdout: '' }, // park warn no_text (6s)
-      { kind: 'error', error: { code: 1 } }, // park danger failed (6s)
-      { kind: 'ok' } // ondeck.open CLI ok -> no shown -> 1.5s -> 5s yellow
-    ])
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE }
     })
     const worker = await mountWorker(
       createWorker({
@@ -2402,38 +1440,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { host }
     )
 
-    // 1) Green ok result: 2.9s still green, 3.0s restored to normal
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    await clock.advance(RESULT_MS_OK - 100)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'success')
-    await clock.advance(100)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-    assert.equal(getLatestStatusBarById(host, 'park').icon, 'download')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'neutral')
-
-    // 2) Yellow warning result: 5.9s still yellow, 6.0s restored
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '没有文字')
-    await clock.advance(RESULT_MS_WARN - 100)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '没有文字')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'warning')
-    await clock.advance(100)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'neutral')
-
-    // 3) Red danger result: 5.9s still red, 6.0s restored
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放失败')
-    await clock.advance(RESULT_MS_WARN - 100)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放失败')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'danger')
-    await clock.advance(100)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'neutral')
-
-    // 4) count "打不开": wait 1.5s -> turns yellow; 4.9s still yellow; 5.0s restores with latest count "1 on deck"
+    // 1) count "打不开": wait 1.5s -> turns yellow; 4.9s still yellow; 5.0s restores with "1 on deck"
     await worker.command(COMMAND_OPEN)
     await clock.advance(PANEL_SHOWN_WAIT_MS)
     assert.equal(getLatestStatusBarById(host, 'count').text, '打不开')
@@ -2450,92 +1457,17 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(restoredCount.text, '1 on deck')
     assert.equal(restoredCount.tone, 'neutral')
 
+    // 2) Repeat open during active yellow warning cancels old timer cleanly and re-arms wait
+    await worker.command(COMMAND_OPEN)
+    await clock.advance(PANEL_SHOWN_WAIT_MS)
+    assert.equal(getLatestStatusBarById(host, 'count').text, '打不开')
+    await clock.advance(OPEN_MISS_MS)
+    assert.equal(getLatestStatusBarById(host, 'count').text, '1 on deck')
+
     allWorkerAudits.push({
       name: 'W2-12',
       host,
       externalSetKeys: [],
-      allowWorkerParkWrites: true,
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-    assert.equal(clock.pendingCount(), 0)
-  })
-
-  test('W2-13: clicking again resets that item timer cleanly; different items timers never interfere', async () => {
-    const clock = new FakeClock(new Date(2026, 11, 10, 14, 40, 0).getTime())
-    const double = createExecDouble([
-      { kind: 'ok', stdout: '第一段剪贴板文字' }, // t=0 park 1
-      { kind: 'ok', stdout: '第二段剪贴板文字' }, // t=1000 park 2
-      { kind: 'ok' }, // t=2000 copyLatest
-      { kind: 'ok', stdout: '第三段剪贴板文字' } // t=2500 park 3 while copy is green
-    ])
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    // t=0: park 1 -> green until t=3000
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-
-    // t=1000: park 2 -> cancels old timer, green until t=4000
-    await clock.advance(1000)
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    assert.equal(getLatestStatusBarById(host, 'count').text, '2 on deck')
-
-    // t=2000: copyLatest -> copy green until t=5000 (park stays green!)
-    await clock.advance(1000)
-    await worker.command(COMMAND_COPY_LATEST)
-    assert.equal(getLatestStatusBarById(host, 'copy').text, '已复制')
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-
-    // t=3000: old park 1 timer would have fired here, MUST NOT revert park!
-    await clock.advance(1000)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    assert.equal(getLatestStatusBarById(host, 'copy').text, '已复制')
-
-    // t=3900: park still green
-    await clock.advance(900)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-
-    // t=4000: park 2 restores, while copy is STILL green until t=5000!
-    await clock.advance(100)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-    assert.equal(getLatestStatusBarById(host, 'copy').text, '已复制')
-
-    // t=4500: park 3 while copy is still green -> copy remains green until t=5000
-    await clock.advance(500)
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    assert.equal(getLatestStatusBarById(host, 'copy').text, '已复制')
-
-    // t=5000: copy restores, park stays green until t=7500
-    await clock.advance(500)
-    assert.equal(getLatestStatusBarById(host, 'copy').text, '复制最新')
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-
-    // t=7500: park 3 restores
-    await clock.advance(2500)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-
-    allWorkerAudits.push({
-      name: 'W2-13',
-      host,
-      externalSetKeys: [],
-      allowWorkerParkWrites: true,
-      allowWorkerCopyWrites: true,
       logs: [...worker.logs],
       refusals: [...worker.refusals]
     })
@@ -2729,12 +1661,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }
   })
 
-  test('W2-17: uiLocale={v:2,locale:"en"} overrides system locale zh-CN for all 3 items, results, and tooltips', async () => {
+  test('W2-17: uiLocale={v:2,locale:"en"} overrides system locale zh-CN for count tooltip, open-miss warning, and Last segment', async () => {
     const clock = new FakeClock(new Date(2026, 11, 10, 14, 50, 0).getTime())
-    const double = createExecDouble([
-      { kind: 'ok', stdout: 'English mode draft' },
-      { kind: 'ok' }
-    ])
+    const double = createExecDouble([{ kind: 'ok' }])
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: { uiLocale: { v: 2, locale: 'en' } }
@@ -2751,32 +1680,22 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { host }
     )
 
-    assert.equal(getLatestStatusBarById(host, 'park').text, 'Park clipboard')
-    assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest')
-    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('On Deck · No parked drafts yet'), true)
-    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true)
+    assert.equal(getLatestStatusBarById(host, 'count').tooltip, `On Deck · No drafts parked · ${EN_GROUP_HINT}`)
 
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, 'Parked')
+    await worker.command(COMMAND_OPEN)
+    await clock.advance(PANEL_SHOWN_WAIT_MS)
+    const missed = getLatestStatusBarById(host, 'count')
+    assert.equal(missed.text, "Can't open")
+    assert.equal(missed.tone, 'warning')
     assert.equal(
-      lastTooltipSegment(getLatestStatusBarById(host, 'park').tooltip),
-      'Last 14:50: Parked "English mode d…". Click back into your input box to keep typing'
-    )
-    assert.equal(getLatestStatusBarById(host, 'count').text, '1 on deck')
-
-    await worker.command(COMMAND_COPY_LATEST)
-    assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copied')
-    assert.equal(
-      lastTooltipSegment(getLatestStatusBarById(host, 'copy').tooltip),
-      'Last 14:50: Copied "English mode d…". Click back into your input box, then press ⌘V'
+      lastTooltipSegment(missed.tooltip),
+      "Last 14:50: Panel didn't open. It can't open in group rooms; click here in a workspace or 1:1 bot chat"
     )
 
     allWorkerAudits.push({
       name: 'W2-17',
       host,
       externalSetKeys: [],
-      allowWorkerParkWrites: true,
-      allowWorkerCopyWrites: true,
       logs: [...worker.logs],
       refusals: [...worker.refusals]
     })
@@ -2832,11 +1751,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
           { host: tc.host }
         )
 
-        assert.equal(getLatestStatusBarById(tc.host, 'park').text, 'Park clipboard', `case=${tc.label}`)
-        assert.equal(getLatestStatusBarById(tc.host, 'copy').text, 'Copy latest', `case=${tc.label}`)
         assert.equal(
-          getLatestStatusBarById(tc.host, 'count').tooltip?.includes(EN_GROUP_HINT),
-          true,
+          getLatestStatusBarById(tc.host, 'count').tooltip,
+          `On Deck · No drafts parked · ${EN_GROUP_HINT}`,
           `case=${tc.label}`
         )
         assert.equal(tc.host.callsOf('storage.set').length, 0, `case=${tc.label} must not write`)
@@ -2855,15 +1772,19 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }
   })
 
-  test('W2-19: live uiLocale change zh-CN -> en updates normal items immediately, restores active green park to English at expiry, and uses English for next Last line', async () => {
+  test('W2-19: live uiLocale change zh-CN -> en updates count tooltip immediately, restores active yellow open-miss to English at expiry, and uses English for next open-miss', async () => {
     const clock = new FakeClock(new Date(2026, 11, 10, 14, 55, 0).getTime())
-    const double = createExecDouble([
-      { kind: 'ok', stdout: '第一条中文停放' },
-      { kind: 'ok', stdout: 'Second English park' }
-    ])
+    const double = createExecDouble([{ kind: 'ok' }, { kind: 'ok' }])
     const host = mockHost({
       capabilities: ['storage:own'],
-      storage: { uiLocale: { v: 2, locale: 'zh-CN' } }
+      storage: {
+        uiLocale: { v: 2, locale: 'zh-CN' },
+        drafts: toJsonDrafts({
+          v: 1,
+          items: [{ id: 'd-1', text: '第一条中文草稿', parkedAt: 1000, updatedAt: 1000 }],
+          deleted: []
+        })
+      }
     })
     const worker = await mountWorker(
       createWorker({
@@ -2877,15 +1798,18 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { host }
     )
 
-    assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-    assert.equal(getLatestStatusBarById(host, 'copy').text, '复制最新')
+    assert.equal(
+      getLatestStatusBarById(host, 'count').tooltip,
+      `1 条草稿停放中 · 最新：第一条中文草稿 · ${ZH_GROUP_HINT}`
+    )
 
-    // Trigger green result on park
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'success')
+    // Trigger yellow open-miss on count
+    await worker.command(COMMAND_OPEN)
+    await clock.advance(PANEL_SHOWN_WAIT_MS)
+    assert.equal(getLatestStatusBarById(host, 'count').text, '打不开')
+    assert.equal(getLatestStatusBarById(host, 'count').tone, 'warning')
 
-    // Simulate panel writing uiLocale -> 'en' while park is showing green result (at t=1s)
+    // Simulate panel writing uiLocale -> 'en' while count is showing yellow open-miss (at t=1s of 5s)
     await clock.advance(1000)
     const localeWriterPanel = () =>
       h(
@@ -2899,42 +1823,35 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       )
     const panel = await mount(localeWriterPanel, { host })
     await panel.press({ type: 'Button', text: 'switch-en' })
+    await flushMicrotasks()
 
-    await waitForStatusBarPredicate(
-      host,
-      (updates) => updates.some((u) => u.id === 'copy' && u.text === 'Copy latest'),
-      'copy switches to English'
-    )
+    // While yellow warning timer is still running, count stays yellow
+    assert.equal(getLatestStatusBarById(host, 'count').text, '打不开')
+    assert.equal(getLatestStatusBarById(host, 'count').tone, 'warning')
 
-    // copy & count immediately switched to English; park stays green until its timer expires
-    assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest')
-    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('1 draft parked'), true)
-    assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-    assert.equal(getLatestStatusBarById(host, 'park').tone, 'success')
+    // When 5s timer expires (+4000ms), count restores to English neutral tooltip
+    await clock.advance(OPEN_MISS_MS - 1000)
+    const countRestored = getLatestStatusBarById(host, 'count')
+    assert.equal(countRestored.icon, 'edit')
+    assert.equal(countRestored.text, '1 on deck')
+    assert.equal(countRestored.tone, 'neutral')
+    assert.equal(countRestored.tooltip?.startsWith('1 draft parked · Latest: 第一条中文草稿'), true)
 
-    // When park's 3s timer expires (+2000ms), park restores to English normal label & tooltip
-    await clock.advance(2000)
-    const parkRestored = getLatestStatusBarById(host, 'park')
-    assert.equal(parkRestored.icon, 'download')
-    assert.equal(parkRestored.text, 'Park clipboard')
-    assert.equal(parkRestored.tone, 'neutral')
-    assert.equal(parkRestored.tooltip?.startsWith('Park text from clipboard'), true)
-
-    // Subsequent action uses English result label & English Last line
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    const parkNext = getLatestStatusBarById(host, 'park')
-    assert.equal(parkNext.text, 'Parked')
-    assert.equal(parkNext.tone, 'success')
+    // Subsequent open-miss uses English label & English Last segment
+    await worker.command(COMMAND_OPEN)
+    await clock.advance(PANEL_SHOWN_WAIT_MS)
+    const countNext = getLatestStatusBarById(host, 'count')
+    assert.equal(countNext.text, "Can't open")
+    assert.equal(countNext.tone, 'warning')
     assert.equal(
-      lastTooltipSegment(parkNext.tooltip),
-      'Last 14:55: Parked "Second English…". Click back into your input box to keep typing'
+      lastTooltipSegment(countNext.tooltip),
+      "Last 14:55: Panel didn't open. It can't open in group rooms; click here in a workspace or 1:1 bot chat"
     )
 
     allWorkerAudits.push({
       name: 'W2-19',
       host,
       externalSetKeys: ['uiLocale'],
-      allowWorkerParkWrites: true,
       logs: [...worker.logs],
       refusals: [...worker.refusals, ...panel.refusals]
     })
@@ -3299,12 +2216,12 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.deactivate()
   })
 
-  test('W3-09 & W3-10: count & copy tooltips show localized image suffixes for text+images & image-only drafts (incl. unmerged inbox), copyLatest reports remaining images, and imageCopy stub rejects safely', async () => {
+  test('W3-10: count tooltip shows localized image suffixes for text+images & image-only drafts (incl. unmerged legacy inbox) and imageCopy rejects invalid/missing IDs safely', async () => {
     const baseNow = new Date(2026, 11, 10, 15, 30, 0).getTime()
     const img1 = makeFakeDraftImage('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     const img2 = makeFakeDraftImage('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
 
-    // 1) zh-CN: latest draft has text + 2 images in unmerged inbox park op
+    // 1) zh-CN: latest draft has text + 2 images in unmerged legacy inbox park op
     {
       const clock = new FakeClock(baseNow)
       const unmergedWithImages: InboxOp = {
@@ -3338,19 +2255,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(countItem.text, '1 on deck')
       assert.equal(countItem.tooltip?.includes('最新：检查部署日志 ［图片 2 张］'), true)
 
-      const copyItem = getLatestStatusBarById(host, 'copy')
-      assert.equal(copyItem.tooltip?.includes('「检查部署日志」 · 图片 2 张'), true)
-
-      // copyLatest copies text and notes remaining 2 images in Last line
-      await worker.command(COMMAND_COPY_LATEST)
-      assert.equal(double.calls.length, 1)
-      assert.equal(double.calls[0].stdinText, '检查部署日志')
-      assert.equal(
-        lastTooltipSegment(getLatestStatusBarById(host, 'copy').tooltip),
-        '上次 15:30：已复制「检查部署日志」。这条还有 2 张图片，到面板里复制'
-      )
-
-      // W3 imageCopy validates id & returns missing for valid non-existent id without invoking osascript
+      // imageCopy validates id & returns missing for valid non-existent id without invoking osascript
       assert.deepEqual(await worker.request('imageCopy', { id: '../x' }), {
         ok: false,
         reason: 'invalid_id'
@@ -3359,20 +2264,19 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         ok: false,
         reason: 'missing'
       })
-      assert.equal(double.calls.length, 1)
+      assert.equal(double.calls.length, 0)
 
       allWorkerAudits.push({
-        name: 'W3-09-10:zh-text-and-images',
+        name: 'W3-10:zh-text-and-images',
         host,
         externalSetKeys: [],
-        allowWorkerCopyWrites: true,
         logs: [...worker.logs],
         refusals: [...worker.refusals]
       })
       await worker.deactivate()
     }
 
-    // 2) zh-CN: image-only draft (1 image) -> count tooltip "最新：［图片］", copyLatest shows copyImageFailed without calling pbcopy
+    // 2) zh-CN: image-only draft (1 image) -> count tooltip "最新：［图片］"
     {
       const clock = new FakeClock(baseNow)
       const double = createExecDouble([{ kind: 'ok' }])
@@ -3407,16 +2311,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       )
 
       assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('最新：［图片］'), true)
-      assert.equal(getLatestStatusBarById(host, 'copy').tooltip?.includes('· 图片 1 张'), true)
-
-      await worker.command(COMMAND_COPY_LATEST)
       assert.equal(double.calls.length, 0)
-      assert.equal(getLatestStatusBarById(host, 'copy').text, '复制失败')
-      assert.equal(getLatestStatusBarById(host, 'copy').tone, 'danger')
-      assert.equal(
-        getLatestStatusBarById(host, 'copy').tooltip?.includes('另存为文件'),
-        true
-      )
 
       allWorkerAudits.push({
         name: 'W3-10:zh-image-only',
@@ -3428,7 +2323,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       await worker.deactivate()
     }
 
-    // 3) en: text+2 images & 1-image-only tooltips
+    // 3) en: text+2 images tooltip
     {
       const clock = new FakeClock(baseNow)
       const host = mockHost({
@@ -3465,10 +2360,6 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         getLatestStatusBarById(host, 'count').tooltip?.includes('Latest: Check logs [2 images]'),
         true
       )
-      assert.equal(
-        getLatestStatusBarById(host, 'copy').tooltip?.includes('"Check logs" · 2 images'),
-        true
-      )
 
       allWorkerAudits.push({
         name: 'W3-10:en-text-and-images',
@@ -3487,19 +2378,19 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         label: 'uiLocale-en',
         storage: { uiLocale: { v: 2, locale: 'en' } as JsonValue },
         env: { LANG: 'zh_CN.UTF-8' },
-        expectedPark: 'Park clipboard'
+        expectedTooltip: `On Deck · No drafts parked · ${EN_GROUP_HINT}`
       },
       {
         label: 'missing-uiLocale-zh-env',
         storage: undefined,
         env: { LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' },
-        expectedPark: 'Park clipboard'
+        expectedTooltip: `On Deck · No drafts parked · ${EN_GROUP_HINT}`
       },
       {
         label: 'uiLocale-zh-en-env',
         storage: { uiLocale: ZH_UI_LOCALE },
         env: { LANG: 'en_US.UTF-8' },
-        expectedPark: '停放剪贴板'
+        expectedTooltip: `On Deck · 还没有停放的草稿 · ${ZH_GROUP_HINT}`
       }
     ]
 
@@ -3513,7 +2404,11 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         }),
         { host }
       )
-      assert.equal(getLatestStatusBarById(host, 'park').text, sc.expectedPark, `case=${sc.label}`)
+      assert.equal(
+        getLatestStatusBarById(host, 'count').tooltip,
+        sc.expectedTooltip,
+        `case=${sc.label}`
+      )
       allWorkerAudits.push({
         name: `W3-12:${sc.label}`,
         host,
@@ -3639,918 +2534,31 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.deactivate()
   })
 
-  test('W3-15: parkClipboard text budget pre-check blocks writes with danger "停放失败" + budgetFull when >60,000 B, and succeeds when evicting deleted fits budget', async () => {
-    const baseNow = new Date(2026, 11, 10, 15, 40, 0).getTime()
-    // 5,000 Chinese chars = 15,000 UTF-8 bytes per item; 4 items = ~60,300 bytes (> 60,000 B)!
-    const makeBigItem = (i: number) => ({
-      id: `big-${i}`,
-      text: `${String(i).padStart(2, '0')}${'汉'.repeat(4998)}`,
-      parkedAt: baseNow - (i + 1) * 1000,
-      updatedAt: baseNow - (i + 1) * 1000
-    })
-
-    // 1) Over 60,000 bytes in items alone (4 x 5,000 Chinese chars) -> rejects parkClipboard with ZERO writes!
-    {
-      const clock = new FakeClock(baseNow)
-      const fullItems = Array.from({ length: 4 }, (_, i) => makeBigItem(i))
-      const draftsFull: DraftsData = { v: 1, items: fullItems, deleted: [] }
-      assert.ok(
-        new TextEncoder().encode(JSON.stringify(draftsFull)).byteLength > DRAFTS_BUDGET_BYTES
-      )
-
-      const double = createExecDouble([{ kind: 'ok', stdout: '汉'.repeat(2000) }])
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE, drafts: toJsonDrafts(draftsFull) }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(host.callsOf('storage.set').length, 0)
-      assert.equal(getInboxEntriesFromStorage(host).length, 0)
-
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'warning')
-      assert.equal(parkItem.text, '停放失败')
-      assert.equal(parkItem.tone, 'danger')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 15:40：On Deck 存不下更多草稿了；删掉几条长草稿再停放'
-      )
-
-      // Timer should be RESULT_MS_WARN (6s)
-      await clock.advance(RESULT_MS_WARN - 100)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '停放失败')
-      await clock.advance(100)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-
-      allWorkerAudits.push({
-        name: 'W3-15:budget-full-zh',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 2) Same budget-full check in English
-    {
-      const clock = new FakeClock(baseNow)
-      const fullItems = Array.from({ length: 4 }, (_, i) => makeBigItem(i))
-      const double = createExecDouble([{ kind: 'ok', stdout: '汉'.repeat(2000) }])
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { drafts: toJsonDrafts({ v: 1, items: fullItems, deleted: [] }) }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(host.callsOf('storage.set').length, 0)
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.text, 'Park failed')
-      assert.equal(parkItem.tone, 'danger')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        'Last 15:40: On Deck is full; delete a few long drafts, then park again'
-      )
-
-      allWorkerAudits.push({
-        name: 'W3-15:budget-full-en',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 3) 3 items + 4 deleted (>60,000 B combined, but evicting deleted fits within 60,000 B) -> parks normally!
-    {
-      const clock = new FakeClock(baseNow)
-      const threeItems = Array.from({ length: 3 }, (_, i) => makeBigItem(i))
-      const fourDeleted = Array.from({ length: 4 }, (_, i) => ({
-        id: `del-${i}`,
-        text: `${String(i).padStart(2, '0')}${'字'.repeat(4998)}`,
-        parkedAt: baseNow - (i + 20) * 1000,
-        deletedAt: baseNow - (i + 1) * 1000
-      }))
-      const double = createExecDouble([{ kind: 'ok', stdout: '放得下的新草稿' }])
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: {
-          uiLocale: ZH_UI_LOCALE,
-          drafts: toJsonDrafts({ v: 1, items: threeItems, deleted: fourDeleted })
-        }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(getInboxEntriesFromStorage(host).length, 1)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-      assert.equal(getLatestStatusBarById(host, 'park').tone, 'success')
-
-      allWorkerAudits.push({
-        name: 'W3-15:budget-fits-after-evict',
-        host,
-        externalSetKeys: [],
-        allowWorkerParkWrites: true,
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 4) Image park budget-full: drafts items already fill >60,000 B -> image file cleaned up, ZERO inbox writes, danger 停放失败 + budgetFull
-    {
-      const clock = new FakeClock(baseNow)
-      const fullItems = Array.from({ length: 4 }, (_, i) => makeBigItem(i))
-      const imgBuf = makeTestPng(8192, 640, 480, 0x41)
-      const double = createExecDouble(
-        [
-          {
-            kind: 'ok',
-            stdout: JSON.stringify({ kind: 'image', w: 640, h: 480, bytes: imgBuf.byteLength }),
-            onExec: async (args) => {
-              await fs.writeFile(args[3], imgBuf)
-            }
-          }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: {
-          uiLocale: ZH_UI_LOCALE,
-          drafts: toJsonDrafts({ v: 1, items: fullItems, deleted: [] })
-        }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(host.callsOf('storage.set').length, 0)
-      assert.equal(getInboxEntriesFromStorage(host).length, 0)
-      // Newly saved image file AND staging file must BOTH be cleaned up!
-      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'warning')
-      assert.equal(parkItem.text, '停放失败')
-      assert.equal(parkItem.tone, 'danger')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 15:40：On Deck 存不下更多草稿了；删掉几条长草稿再停放'
-      )
-
-      allWorkerAudits.push({
-        name: 'W3-15:image-budget-full',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
-  test('W3-01: parkClipboard osascript clip-read handles screenshot image, text priority, Finder image, Finder PDF filename, and empty clipboard', async () => {
-    const baseNow = new Date(2026, 11, 10, 16, 0, 0).getTime()
-
-    // 1) Screenshot image: clip-read writes PNG to stagingPath -> saves permanent image BEFORE inbox write, green 已停放, no pbpaste call
-    {
-      const clock = new FakeClock(baseNow)
-      const pngBytes = makeTestPng(819_200, 1280, 720, 0x3c)
-      const expectedSha = computeSha256(pngBytes)
-      let fileExistedBeforeInboxSet = false
-      const backing = new Map<string, JsonValue>([['uiLocale', ZH_UI_LOCALE]])
-
-      const double = createExecDouble(
-        [
-          {
-            kind: 'ok',
-            stdout: JSON.stringify({
-              kind: 'image',
-              w: 1280,
-              h: 720,
-              bytes: pngBytes.byteLength
-            }),
-            onExec: async (args) => {
-              await fs.writeFile(args[3], pngBytes)
-            }
-          }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        results: {
-          'storage.keys': () => ({ keys: [...backing.keys()] }),
-          'storage.get': (params: unknown) => {
-            const key = (params as { key: string }).key
-            return { value: backing.has(key) ? backing.get(key)! : null }
-          },
-          'storage.set': async (params: unknown) => {
-            const { key, value } = params as { key: string; value: JsonValue }
-            const parsed = parseInboxOp(value)
-            if (parsed && parsed.op === 'park' && parsed.images && parsed.images.length === 1) {
-              const entries = await fs.readdir(currentTestImagesDir)
-              fileExistedBeforeInboxSet = entries.includes(`${parsed.images[0].id}.png`)
-            }
-            backing.set(key, value)
-            return { ok: true }
-          }
-        }
-      })
-
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-
-      // Only osascript was called — pbpaste was NOT called!
-      assert.equal(double.calls.length, 1)
-      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
-      assert.equal(fileExistedBeforeInboxSet, true, 'image file MUST be persisted before inbox write')
-
-      const inboxKeys = [...backing.keys()].filter(isInboxKey)
-      assert.equal(inboxKeys.length, 1)
-      const parsedOp = parseInboxOp(backing.get(inboxKeys[0]))
-      assert.ok(parsedOp && parsedOp.op === 'park')
-      assert.equal(parsedOp.text, '')
-      assert.equal(parsedOp.images?.length, 1)
-      const imgMeta = parsedOp.images![0]
-      assert.equal(isValidDraftImage(imgMeta), true)
-      assert.equal(imgMeta.mime, 'image/png')
-      assert.equal(imgMeta.w, 1280)
-      assert.equal(imgMeta.h, 720)
-      assert.equal(imgMeta.bytes, pngBytes.byteLength)
-      assert.equal(imgMeta.sha256, expectedSha)
-
-      // Staging .tmp file must be gone, only permanent <id>.png remains
-      assert.deepEqual(await fs.readdir(currentTestImagesDir), [`${imgMeta.id}.png`])
-
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'check')
-      assert.equal(parkItem.text, '已停放')
-      assert.equal(parkItem.tone, 'success')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 16:00：已停放一张图片（1280×720，800 KB）。点回输入框继续打字'
-      )
-
-      const countItem = getLatestStatusBarById(host, 'count')
-      assert.equal(countItem.text, '1 on deck')
-      assert.equal(countItem.tooltip?.includes('最新：［图片］'), true)
-
-      // Timer restores after 3s (RESULT_MS_OK)
-      await clock.advance(RESULT_MS_OK)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-
-      allWorkerAudits.push({
-        name: 'W3-01:screenshot',
-        host,
-        externalSetKeys: [],
-        allowWorkerParkWrites: true,
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 2) Text priority: clip-read returns none -> falls through to pbpaste text
-    {
-      const clock = new FakeClock(baseNow)
-      const double = createExecDouble(
-        [
-          { kind: 'ok', stdout: '{"kind":"none"}' },
-          { kind: 'ok', stdout: '纯文本优先停放' }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(double.calls.length, 2)
-      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
-      assert.equal(double.calls[1].file, PBPASTE_PATH)
-      const entries = getInboxEntriesFromStorage(host)
-      assert.equal(entries.length, 1)
-      assert.equal(entries[0].op.op, 'park')
-      assert.equal(entries[0].op.text, '纯文本优先停放')
-      assert.equal('images' in entries[0].op, false)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-
-      allWorkerAudits.push({
-        name: 'W3-01:text-priority',
-        host,
-        externalSetKeys: [],
-        allowWorkerParkWrites: true,
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 3) Finder image file (clip-read converts and returns image) -> parks as image
-    {
-      const clock = new FakeClock(baseNow)
-      const finderPng = makeTestPng(2 * 1024 * 1024, 1920, 1080, 0x55)
-      const double = createExecDouble(
-        [
-          {
-            kind: 'ok',
-            stdout: JSON.stringify({
-              kind: 'image',
-              w: 1920,
-              h: 1080,
-              bytes: finderPng.byteLength
-            }),
-            onExec: async (args) => {
-              await fs.writeFile(args[3], finderPng)
-            }
-          }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: { v: 2, locale: 'en' } }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(double.calls.length, 1)
-      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
-      const entries = getInboxEntriesFromStorage(host)
-      assert.equal(entries.length, 1)
-      assert.equal(entries[0].op.op, 'park')
-      assert.equal(entries[0].op.text, '')
-      assert.equal(entries[0].op.images?.length, 1)
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.text, 'Parked')
-      assert.equal(parkItem.tone, 'success')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        'Last 16:00: Parked an image (1920×1080, 2.0 MB). Click back into your input box to keep typing'
-      )
-
-      allWorkerAudits.push({
-        name: 'W3-01:finder-image-en',
-        host,
-        externalSetKeys: [],
-        allowWorkerParkWrites: true,
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 4) Finder .pdf file: clip-read returns none -> pbpaste returns filename -> parks filename
-    {
-      const clock = new FakeClock(baseNow)
-      const double = createExecDouble(
-        [
-          { kind: 'ok', stdout: '{"kind":"none"}' },
-          { kind: 'ok', stdout: 'architecture-spec.pdf' }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      const entries = getInboxEntriesFromStorage(host)
-      assert.equal(entries.length, 1)
-      assert.equal(entries[0].op.text, 'architecture-spec.pdf')
-      assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
-
-      allWorkerAudits.push({
-        name: 'W3-01:finder-pdf',
-        host,
-        externalSetKeys: [],
-        allowWorkerParkWrites: true,
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 5) Empty clipboard: clip-read returns none & pbpaste returns '' -> yellow 没有文字
-    {
-      const clock = new FakeClock(baseNow)
-      const double = createExecDouble(
-        [
-          { kind: 'ok', stdout: '{"kind":"none"}' },
-          { kind: 'ok', stdout: '' }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(getInboxEntriesFromStorage(host).length, 0)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '没有文字')
-      assert.equal(getLatestStatusBarById(host, 'park').tone, 'warning')
-
-      allWorkerAudits.push({
-        name: 'W3-01:empty',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
-  test('W3-02: parkClipboard rejects >10 MB image and 300 MB full folder with warning "图片太大" (6s), no inbox key, and no leftover files; bad_image & storage.set fail clean up and show danger "停放失败"', async () => {
-    const baseNow = new Date(2026, 11, 10, 16, 2, 0).getTime()
-
-    // 1) >10 MB clipboard image (12.1 MB)
-    {
-      const clock = new FakeClock(baseNow)
-      const bigBytes = Math.round(12.1 * 1024 * 1024)
-      const bigPng = makeTestPng(bigBytes, 3840, 2160, 0x11)
-      const double = createExecDouble(
-        [
-          {
-            kind: 'ok',
-            stdout: JSON.stringify({ kind: 'image', w: 3840, h: 2160, bytes: bigBytes }),
-            onExec: async (args) => {
-              await fs.writeFile(args[3], bigPng)
-            }
-          }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(getInboxEntriesFromStorage(host).length, 0)
-      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
-
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'warning')
-      assert.equal(parkItem.text, '图片太大')
-      assert.equal(parkItem.tone, 'warning')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 16:02：剪贴板里的图片 12.1 MB，每张最多 10 MB；没有停放'
-      )
-
-      await clock.advance(RESULT_MS_WARN - 100)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '图片太大')
-      await clock.advance(100)
-      assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
-
-      allWorkerAudits.push({
-        name: 'W3-02:too-big',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 2) Folder already at 299 MB -> 2 MB clipboard image hits 300 MB full limit
-    {
-      const clock = new FakeClock(baseNow)
-      const existingId = '11111111111111111111111111111111'
-      const fillerPath = path.join(currentTestImagesDir, `${existingId}.png`)
-      await fs.writeFile(fillerPath, makeTestPng(64))
-      await fs.truncate(fillerPath, MAX_IMAGES_TOTAL_BYTES - 1024 * 1024)
-
-      const twoMbPng = makeTestPng(2 * 1024 * 1024, 1024, 768, 0x22)
-      const double = createExecDouble(
-        [
-          {
-            kind: 'ok',
-            stdout: JSON.stringify({
-              kind: 'image',
-              w: 1024,
-              h: 768,
-              bytes: twoMbPng.byteLength
-            }),
-            onExec: async (args) => {
-              await fs.writeFile(args[3], twoMbPng)
-            }
-          }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: {
-          uiLocale: ZH_UI_LOCALE,
-          drafts: toJsonDrafts({
-            v: 1,
-            items: [
-              {
-                id: 'd-keep',
-                text: 'keep',
-                parkedAt: baseNow - 60_000,
-                updatedAt: baseNow - 60_000,
-                images: [makeFakeDraftImage(existingId)]
-              }
-            ],
-            deleted: []
-          })
-        }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(getInboxEntriesFromStorage(host).length, 0)
-      assert.deepEqual(await fs.readdir(currentTestImagesDir), [`${existingId}.png`])
-
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'warning')
-      assert.equal(parkItem.text, '图片太大')
-      assert.equal(parkItem.tone, 'warning')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 16:02：On Deck 的图片已经占满 300 MB；没有停放'
-      )
-
-      await fs.unlink(fillerPath)
-      allWorkerAudits.push({
-        name: 'W3-02:full-300mb',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 3) Invalid magic bytes (PDF disguised in staging) -> danger 停放失败, staging cleaned up
-    {
-      const clock = new FakeClock(baseNow)
-      const pdfBytes = Buf.from('%PDF-1.7 not an image', 'utf8')
-      const double = createExecDouble(
-        [
-          {
-            kind: 'ok',
-            stdout: JSON.stringify({ kind: 'image', w: 100, h: 100, bytes: pdfBytes.byteLength }),
-            onExec: async (args) => {
-              await fs.writeFile(args[3], pdfBytes)
-            }
-          }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.equal(getInboxEntriesFromStorage(host).length, 0)
-      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.text, '停放失败')
-      assert.equal(parkItem.tone, 'danger')
-
-      allWorkerAudits.push({
-        name: 'W3-02:bad-image',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 4) storage.set fails after image saved -> newly saved image file cleaned up, danger 停放失败
-    {
-      const clock = new FakeClock(baseNow)
-      const pngBytes = makeTestPng(4096, 320, 240, 0x77)
-      const double = createExecDouble(
-        [
-          {
-            kind: 'ok',
-            stdout: JSON.stringify({ kind: 'image', w: 320, h: 240, bytes: pngBytes.byteLength }),
-            onExec: async (args) => {
-              await fs.writeFile(args[3], pngBytes)
-            }
-          }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE },
-        results: {
-          'storage.set': () => {
-            throw hostError('unavailable', 'disk full')
-          }
-        }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
-      assert.equal(getLatestStatusBarById(host, 'park').text, '停放失败')
-      assert.equal(getLatestStatusBarById(host, 'park').tone, 'danger')
-
-      allWorkerAudits.push({
-        name: 'W3-02:storage-set-fail',
-        host,
-        externalSetKeys: [],
-        allowWorkerParkWrites: true,
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
-  test('W3-03: osascript clip-read enforces exact args/timeout/maxBuffer/no-shell; timeout, non-zero, maxBuffer (>64KB), and invalid JSON abort with danger "停放失败", zero writes, zero path leaks, and staging cleanup', async () => {
-    const baseNow = new Date(2026, 11, 10, 16, 5, 0).getTime()
-    const expectedScriptsDir = resolveDefaultScriptsDir()
-    const expectedReadScript = path.join(expectedScriptsDir, CLIP_READ_SCRIPT)
-
-    const failureCases: Array<{
-      label: string
-      behavior: ExecBehavior
-      expectedLogPattern: RegExp
-    }> = [
-      {
-        label: 'timeout',
-        behavior: {
-          kind: 'error',
-          error: {
-            killed: true,
-            signal: 'SIGTERM',
-            code: null,
-            message: `Command timed out: /usr/bin/osascript ${expectedReadScript} ${currentTestImagesDir}/secret.png.tmp`
-          },
-          onExec: async (args) => {
-            // Simulate partial staging file left before timeout
-            await fs.writeFile(args[3], Buf.from([1, 2, 3]))
-          }
-        },
-        expectedLogPattern: /timeout/
-      },
-      {
-        label: 'non-zero',
-        behavior: {
-          kind: 'error',
-          error: {
-            code: 1,
-            message: `execution error at ${currentTestImagesDir}/secret.png.tmp`
-          }
-        },
-        expectedLogPattern: /code=1/
-      },
-      {
-        label: 'maxBuffer',
-        behavior: {
-          kind: 'error',
-          error: {
-            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
-            message: `stdout maxBuffer length exceeded for ${expectedReadScript}`
-          }
-        },
-        expectedLogPattern: /ERR_CHILD_PROCESS_STDIO_MAXBUFFER/
-      },
-      {
-        label: 'invalid-json',
-        behavior: {
-          kind: 'ok',
-          stdout: 'NOT_JSON_OUTPUT_SECRET_999'
-        },
-        expectedLogPattern: /invalid_json/
-      }
-    ]
-
-    allSensitiveStrings.push('NOT_JSON_OUTPUT_SECRET_999')
-
-    for (const tc of failureCases) {
-      const clock = new FakeClock(baseNow)
-      const double = createExecDouble([tc.behavior], { handleOsascriptInQueue: true })
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: { uiLocale: ZH_UI_LOCALE }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-
-      // Exactly 1 call (osascript clip-read); NEVER fell through to pbpaste!
-      assert.equal(double.calls.length, 1, `case=${tc.label}`)
-      const call = double.calls[0]
-      assert.equal(call.file, OSASCRIPT_PATH)
-      assert.equal(call.args.length, 4)
-      assert.equal(call.args[0], '-l')
-      assert.equal(call.args[1], 'JavaScript')
-      assert.equal(call.args[2], expectedReadScript)
-      assert.equal(call.args[3].startsWith(`${currentTestImagesDir}/`), true)
-      assert.match(path.basename(call.args[3]), /^[0-9a-f]{32}\.png\.tmp$/)
-      assert.equal(call.options.timeout, OSASCRIPT_TIMEOUT_MS)
-      assert.equal(call.options.maxBuffer, OSASCRIPT_MAX_BUFFER_BYTES)
-      assert.equal('shell' in (call.options as Record<string, unknown>), false)
-
-      // Zero storage writes, staging file cleaned up
-      assert.deepEqual(host.data().storage, { uiLocale: ZH_UI_LOCALE })
-      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
-
-      const parkItem = getLatestStatusBarById(host, 'park')
-      assert.equal(parkItem.icon, 'warning')
-      assert.equal(parkItem.text, '停放失败')
-      assert.equal(parkItem.tone, 'danger')
-      assert.equal(
-        lastTooltipSegment(parkItem.tooltip),
-        '上次 16:05：没读到剪贴板。剪贴板里的文字还在，可以再点一次'
-      )
-
-      // Log contains error code ONLY — zero file paths or stdout!
-      assert.equal(worker.logs.length, 1)
-      assert.match(worker.logs[0], tc.expectedLogPattern)
-      assert.equal(worker.logs[0].includes(currentTestImagesDir), false)
-      assert.equal(worker.logs[0].includes(expectedReadScript), false)
-      assert.equal(worker.logs[0].includes('NOT_JSON_OUTPUT_SECRET_999'), false)
-
-      allWorkerAudits.push({
-        name: `W3-03:${tc.label}`,
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
   test('W3-04 & W3-05: imageCopy runs clip-write.js for existing valid ID, rejects invalid/missing IDs before fs/osascript, and returns copy_failed with code-only log on osascript failure', async () => {
     const expectedWriteScript = path.join(resolveDefaultScriptsDir(), CLIP_WRITE_SCRIPT)
     const pngBytes = makeTestPng(4096, 640, 480, 0x61)
 
     let statCallsForInvalid = 0
-    const double = createExecDouble(
-      [
-        { kind: 'ok', stdout: '{"ok":true}' },
-        {
-          kind: 'error',
-          error: {
-            code: 1,
-            message: `clip-write failed for ${currentTestImagesDir}/should-not-leak.png`
-          }
-        },
-        {
-          kind: 'error',
-          error: {
-            killed: true,
-            signal: 'SIGTERM',
-            code: null,
-            message: `timeout on ${expectedWriteScript}`
-          }
-        },
-        { kind: 'error', error: { code: 'ENOENT' } }
-      ],
-      { handleOsascriptInQueue: true }
-    )
+    const double = createExecDouble([
+      { kind: 'ok', stdout: '{"ok":true}' },
+      {
+        kind: 'error',
+        error: {
+          code: 1,
+          message: `clip-write failed for ${currentTestImagesDir}/should-not-leak.png`
+        }
+      },
+      {
+        kind: 'error',
+        error: {
+          killed: true,
+          signal: 'SIGTERM',
+          code: null,
+          message: `timeout on ${expectedWriteScript}`
+        }
+      },
+      { kind: 'error', error: { code: 'ENOENT' } }
+    ])
 
     const host = mockHost({ capabilities: ['storage:own'] })
     const worker = await mountWorker(
@@ -4658,245 +2666,6 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.deactivate()
   })
 
-  test('W3-06: copyLatest copies text (with remaining image count) for text+images, copies first image via clip-write.js for image-only (with copied op + stale cleanup), and shows danger copyImageFailed without writing on failure', async () => {
-    const baseNow = new Date(2026, 11, 10, 16, 10, 0).getTime()
-    const img1Id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-    const img2Id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-    const img1 = makeFakeDraftImage(img1Id)
-    const img2 = makeFakeDraftImage(img2Id)
-
-    // Write img1.png and img2.png in temp imagesDir
-    const img1Path = path.join(currentTestImagesDir, `${img1Id}.png`)
-    const img2Path = path.join(currentTestImagesDir, `${img2Id}.png`)
-    await fs.writeFile(img1Path, makeTestPng(2048))
-    await fs.writeFile(img2Path, makeTestPng(2048))
-
-    // 1) Image-only draft (2 images): copies img1 via clip-write.js, writes copied op (text: ''), deletes stale copied op on repeat click
-    {
-      const clock = new FakeClock(baseNow)
-      const double = createExecDouble(
-        [
-          { kind: 'ok', stdout: '{"ok":true}' },
-          { kind: 'ok', stdout: '{"ok":true}' }
-        ],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: {
-          uiLocale: ZH_UI_LOCALE,
-          drafts: toJsonDrafts({
-            v: 1,
-            items: [
-              {
-                id: 'd-two-imgs',
-                text: '',
-                parkedAt: baseNow - 30_000,
-                updatedAt: baseNow - 30_000,
-                images: [img1, img2]
-              }
-            ],
-            deleted: []
-          })
-        }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      // First click
-      await worker.command(COMMAND_COPY_LATEST)
-      assert.equal(double.calls.length, 1)
-      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
-      assert.equal(double.calls[0].args[2].endsWith(`/scripts/${CLIP_WRITE_SCRIPT}`), true)
-      assert.equal(double.calls[0].args[3], img1Path)
-      assert.equal(
-        double.calls.some((c) => c.file === PBCOPY_PATH),
-        false
-      )
-
-      const firstInbox = getInboxEntriesFromStorage(host)
-      assert.equal(firstInbox.length, 1)
-      assert.deepEqual(firstInbox[0].op, {
-        v: 1,
-        op: 'copied',
-        id: 'd-two-imgs',
-        text: '',
-        at: baseNow
-      })
-
-      const copyItem = getLatestStatusBarById(host, 'copy')
-      assert.equal(copyItem.icon, 'check')
-      assert.equal(copyItem.text, '已复制')
-      assert.equal(copyItem.tone, 'success')
-      assert.equal(
-        lastTooltipSegment(copyItem.tooltip),
-        '上次 16:10：已复制一张图片。先点回输入框，再按 ⌘V'
-      )
-
-      // Repeat click 5s later -> deletes first copied key, leaves only 1 copied key for d-two-imgs
-      await clock.advance(5_000)
-      await worker.command(COMMAND_COPY_LATEST)
-      assert.equal(double.calls.length, 2)
-      assert.equal(double.calls[1].args[3], img1Path)
-      const secondInbox = getInboxEntriesFromStorage(host)
-      assert.equal(secondInbox.length, 1)
-      assert.equal(secondInbox[0].op.op, 'copied')
-      assert.equal(secondInbox[0].op.at, baseNow + 5_000)
-
-      allWorkerAudits.push({
-        name: 'W3-06:image-only-ok',
-        host,
-        externalSetKeys: [],
-        allowWorkerCopyWrites: true,
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-
-    // 2) Image-only draft where clip-write.js fails -> danger 复制失败 + copyImageFailed, NO copied op written
-    {
-      const clock = new FakeClock(baseNow)
-      const double = createExecDouble(
-        [{ kind: 'error', error: { code: 1 } }],
-        { handleOsascriptInQueue: true }
-      )
-      const host = mockHost({
-        capabilities: ['storage:own'],
-        storage: {
-          uiLocale: ZH_UI_LOCALE,
-          drafts: toJsonDrafts({
-            v: 1,
-            items: [
-              {
-                id: 'd-img-fail',
-                text: '',
-                parkedAt: baseNow - 20_000,
-                updatedAt: baseNow - 20_000,
-                images: [img1]
-              }
-            ],
-            deleted: []
-          })
-        }
-      })
-      const worker = await mountWorker(
-        createWorker({
-          execFile: double.execFile,
-          getExecPath: () => DEFAULT_EXEC_PATH,
-          now: clock.now,
-          setTimeout: clock.setTimeout,
-          clearTimeout: clock.clearTimeout
-        }),
-        { host }
-      )
-
-      await worker.command(COMMAND_COPY_LATEST)
-      assert.equal(double.calls.length, 1)
-      assert.equal(getInboxEntriesFromStorage(host).length, 0)
-      const copyItem = getLatestStatusBarById(host, 'copy')
-      assert.equal(copyItem.icon, 'warning')
-      assert.equal(copyItem.text, '复制失败')
-      assert.equal(copyItem.tone, 'danger')
-      assert.equal(
-        lastTooltipSegment(copyItem.tooltip),
-        '上次 16:10：没能把图片放进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，另存为文件'
-      )
-
-      allWorkerAudits.push({
-        name: 'W3-06:image-only-fail',
-        host,
-        externalSetKeys: [],
-        logs: [...worker.logs],
-        refusals: [...worker.refusals]
-      })
-      await worker.deactivate()
-    }
-  })
-
-  test('W3-09b: parking the same screenshot twice via status bar returns neutral "已停放过", cleans up duplicate file, and writes nothing', async () => {
-    const baseNow = new Date(2026, 11, 10, 16, 15, 0).getTime()
-    const clock = new FakeClock(baseNow)
-    const pngBytes = makeTestPng(8192, 800, 600, 0x99)
-
-    const double = createExecDouble(
-      [
-        {
-          kind: 'ok',
-          stdout: JSON.stringify({ kind: 'image', w: 800, h: 600, bytes: pngBytes.byteLength }),
-          onExec: async (args) => {
-            await fs.writeFile(args[3], pngBytes)
-          }
-        },
-        {
-          kind: 'ok',
-          stdout: JSON.stringify({ kind: 'image', w: 800, h: 600, bytes: pngBytes.byteLength }),
-          onExec: async (args) => {
-            await fs.writeFile(args[3], pngBytes)
-          }
-        }
-      ],
-      { handleOsascriptInQueue: true }
-    )
-
-    const host = mockHost({
-      capabilities: ['storage:own'],
-      storage: { uiLocale: ZH_UI_LOCALE }
-    })
-    const worker = await mountWorker(
-      createWorker({
-        execFile: double.execFile,
-        getExecPath: () => DEFAULT_EXEC_PATH,
-        now: clock.now,
-        setTimeout: clock.setTimeout,
-        clearTimeout: clock.clearTimeout
-      }),
-      { host }
-    )
-
-    // 1st park -> succeeds
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    const firstInbox = getInboxEntriesFromStorage(host)
-    assert.equal(firstInbox.length, 1)
-    const filesAfterFirst = await fs.readdir(currentTestImagesDir)
-    assert.equal(filesAfterFirst.length, 1)
-
-    // 2nd park of exact same screenshot 2 minutes later -> duplicate!
-    await clock.advance(2 * 60_000)
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-
-    assert.equal(getInboxEntriesFromStorage(host).length, 1)
-    // Duplicate file MUST be cleaned up, leaving ONLY the original image file!
-    assert.deepEqual(await fs.readdir(currentTestImagesDir), filesAfterFirst)
-
-    const parkItem = getLatestStatusBarById(host, 'park')
-    assert.equal(parkItem.icon, 'check')
-    assert.equal(parkItem.text, '已停放过')
-    assert.equal(parkItem.tone, 'neutral')
-    assert.equal(
-      lastTooltipSegment(parkItem.tooltip),
-      '上次 16:17：这段已经在 On Deck 里了（2 分钟前停放），没有重复添加'
-    )
-
-    allWorkerAudits.push({
-      name: 'W3-09b:image-duplicate',
-      host,
-      externalSetKeys: [],
-      allowWorkerParkWrites: true,
-      logs: [...worker.logs],
-      refusals: [...worker.refusals]
-    })
-    await worker.deactivate()
-  })
-
   test('X1-01: strict mockHost rejects tooltip > 256, text > 64, invalid icon, and invalid tone with code=invalid_params', async () => {
     const host = mockHost({ capabilities: ['storage:own'] })
     let capturedApi: Parameters<NonNullable<Parameters<typeof mountWorker>[0]['default']>>[0] | null = null
@@ -4953,7 +2722,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await probe.deactivate()
   })
 
-  test('X1-02: en pencil open-miss regression on strict host never triggers invalid_params and never freezes count on restore, parkClipboard, or storage delete', async () => {
+  test('X1-02: en pencil open-miss regression on strict host never triggers invalid_params and never freezes count on restore, storage add, or storage delete', async () => {
     const baseNow = new Date(2026, 11, 10, 16, 20, 0).getTime()
     const clock = new FakeClock(baseNow)
     const img1 = makeFakeDraftImage('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
@@ -4979,8 +2748,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }
 
     const double = createExecDouble([
-      { kind: 'ok' }, // ondeck.open CLI succeeds (group room -> no panel check-in)
-      { kind: 'ok', stdout: 'Fourth parked from clipboard' } // parkClipboard
+      { kind: 'ok' } // ondeck.open CLI succeeds (group room -> no panel check-in)
     ])
     const host = mockHost({
       capabilities: ['storage:own'],
@@ -5016,7 +2784,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(countMissed.tooltip?.includes(EN_GROUP_HINT), false)
     assert.equal(
       lastTooltipSegment(countMissed.tooltip),
-      'Last 16:20: Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat'
+      "Last 16:20: Panel didn't open. It can't open in group rooms; click here in a workspace or 1:1 bot chat"
     )
     assert.deepEqual(host.refusals, [], 'zero invalid_params refusals on open-miss')
     assert.equal(
@@ -5034,18 +2802,21 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(countRestored.tooltip?.includes(EN_GROUP_HINT), false)
     assert.equal(
       lastTooltipSegment(countRestored.tooltip),
-      'Last 16:20: Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat'
+      "Last 16:20: Panel didn't open. It can't open in group rooms; click here in a workspace or 1:1 bot chat"
     )
 
-    // 3) Subsequent parkClipboard updates count to "4 on deck" cleanly!
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(getLatestStatusBarById(host, 'count').text, '4 on deck')
-    assert.equal(getLatestStatusBarById(host, 'park').text, 'Parked')
-
-    // 4) Subsequent storage delete updates count cleanly (not frozen!)
+    // 3) Subsequent panel storage add & delete update count cleanly (not frozen!)
+    const afterAddDrafts: DraftsData = {
+      v: 1,
+      items: [
+        { id: 'd-4', text: 'Fourth parked from panel', parkedAt: baseNow, updatedAt: baseNow },
+        ...initialDrafts.items
+      ],
+      deleted: []
+    }
     const afterDeleteDrafts: DraftsData = {
       v: 1,
-      items: initialDrafts.items.slice(1), // 2 items left in drafts (+ 1 unmerged inbox = 3 on deck)
+      items: initialDrafts.items.slice(1),
       deleted: [
         {
           id: initialDrafts.items[0].id,
@@ -5060,24 +2831,32 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       h(
         Stack,
         null,
+        h(Button, { onPress: () => storage.set('drafts', toJsonDrafts(afterAddDrafts)) }, 'add-draft'),
         h(Button, { onPress: () => storage.set('drafts', toJsonDrafts(afterDeleteDrafts)) }, 'del-draft')
       )
     const panel = await mount(writerPanel, { host })
+    await panel.press({ type: 'Button', text: 'add-draft' })
+    await waitForStatusBarPredicate(
+      host,
+      () => getLatestStatusBarById(host, 'count').text === '4 on deck',
+      'count rises to 4 on deck after panel add'
+    )
+    assert.equal(getLatestStatusBarById(host, 'count').text, '4 on deck')
+
     await panel.press({ type: 'Button', text: 'del-draft' })
     await waitForStatusBarPredicate(
       host,
-      (updates) => getLatestStatusBarById(host, 'count').text === '3 on deck',
-      'count drops to 3 on deck after storage delete'
+      () => getLatestStatusBarById(host, 'count').text === '2 on deck',
+      'count drops to 2 on deck after panel delete'
     )
-    assert.equal(getLatestStatusBarById(host, 'count').text, '3 on deck')
+    assert.equal(getLatestStatusBarById(host, 'count').text, '2 on deck')
     assert.deepEqual(host.refusals, [], 'zero invalid_params refusals across entire open-miss lifecycle')
     assert.equal(worker.logs.some((l) => l.includes('invalid_params')), false)
 
     allWorkerAudits.push({
       name: 'X1-02:en-open-miss-non-freeze',
       host,
-      externalSetKeys: ['drafts'],
-      allowWorkerParkWrites: true,
+      externalSetKeys: ['drafts', 'drafts'],
       logs: [...worker.logs],
       refusals: [...worker.refusals, ...panel.refusals]
     })
@@ -5085,22 +2864,18 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.deactivate()
   })
 
-  test('X1-03: 1x self-healing retry on invalid_params retries once with title-only tooltip, logs 1 safe line, clears stale lastLines, and never loops when retry also fails', async () => {
+  test('X1-03: 1x self-healing retry on invalid_params retries once with title-only tooltip, logs 1 safe line, clears stale countLastLine, and never loops when retry also fails', async () => {
     const baseNow = new Date(2026, 11, 10, 16, 25, 0).getTime()
     const secretDraft = 'TOP_SECRET_DRAFT_RETRY_GUARD_777'
-    const secretClipboard = 'TOP_SECRET_CLIP_RETRY_GUARD_888'
-    allSensitiveStrings.push(secretDraft, secretClipboard)
+    allSensitiveStrings.push(secretDraft)
 
-    // Part 1: First park update after parkClipboard rejects with code='invalid_params' -> retries ONCE immediately with same id/text/icon/tone and title-only tooltip -> succeeds!
+    // Part 1: Count open-miss update rejects once with code='invalid_params' -> retries ONCE immediately with same id/text/icon/tone and title-only tooltip -> succeeds!
     {
       const clock = new FakeClock(baseNow)
-      let armedRejectParkOnce = false
-      const observedParkCalls: StatusBarUpdateParams[] = []
+      let armedRejectCountOnce = false
+      const observedCountCalls: StatusBarUpdateParams[] = []
 
-      const double = createExecDouble([
-        { kind: 'ok', stdout: secretClipboard },
-        { kind: 'ok', stdout: 'Second clean draft' }
-      ])
+      const double = createExecDouble([{ kind: 'ok' }])
       const host = mockHost({
         capabilities: ['storage:own'],
         storage: {
@@ -5114,9 +2889,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         results: {
           'statusBar.update': (params: unknown) => {
             const p = params as StatusBarUpdateParams
-            if (p.id === 'park' && armedRejectParkOnce) {
-              observedParkCalls.push(p)
-              if (observedParkCalls.length === 1) {
+            if (p.id === 'count' && armedRejectCountOnce) {
+              observedCountCalls.push(p)
+              if (observedCountCalls.length === 1) {
                 throw hostError('invalid_params', 'simulated host rejection')
               }
             }
@@ -5136,42 +2911,43 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         { host }
       )
 
-      armedRejectParkOnce = true
-      await worker.command(COMMAND_PARK_CLIPBOARD)
-      armedRejectParkOnce = false
+      await worker.command(COMMAND_OPEN)
+      armedRejectCountOnce = true
+      await clock.advance(PANEL_SHOWN_WAIT_MS)
+      armedRejectCountOnce = false
 
-      assert.equal(observedParkCalls.length, 2, 'worker must retry exactly once on invalid_params')
+      assert.equal(observedCountCalls.length, 2, 'worker must retry exactly once on invalid_params')
       // First call had full fitted tooltip including Last segment
-      assert.equal(observedParkCalls[0].id, 'park')
-      assert.equal(observedParkCalls[0].text, 'Parked')
-      assert.equal(observedParkCalls[0].icon, 'check')
-      assert.equal(observedParkCalls[0].tone, 'success')
-      assert.equal(observedParkCalls[0].tooltip?.includes('Last 16:25:'), true)
+      assert.equal(observedCountCalls[0].id, 'count')
+      assert.equal(observedCountCalls[0].text, "Can't open")
+      assert.equal(observedCountCalls[0].icon, 'info')
+      assert.equal(observedCountCalls[0].tone, 'warning')
+      assert.equal(observedCountCalls[0].tooltip?.includes('Last 16:25:'), true)
 
       // Retry call kept exact same id, text, icon, tone and reduced tooltip to title-only!
-      assert.deepEqual(observedParkCalls[1], {
-        id: 'park',
-        icon: 'check',
-        text: 'Parked',
-        tone: 'success',
-        tooltip: 'Park text from clipboard'
+      assert.deepEqual(observedCountCalls[1], {
+        id: 'count',
+        icon: 'info',
+        text: "Can't open",
+        tone: 'warning',
+        tooltip: '1 draft parked'
       })
 
-      // Exactly 1 concise diagnostic log line with item id and code ONLY — ZERO draft text, clipboard text, or paths!
+      // Exactly 1 concise diagnostic log line with item id and code ONLY — ZERO draft text or paths!
       const statusBarLogs = worker.logs.filter((l) => l.includes('statusBar update'))
       assert.equal(statusBarLogs.length, 1)
-      assert.match(statusBarLogs[0], /id=park/)
+      assert.match(statusBarLogs[0], /id=count/)
       assert.match(statusBarLogs[0], /code=invalid_params/)
       assert.equal(statusBarLogs[0].includes(secretDraft), false)
-      assert.equal(statusBarLogs[0].includes(secretClipboard), false)
       assert.equal(statusBarLogs[0].includes(currentTestImagesDir), false)
       assert.equal(statusBarLogs[0].includes('Application Support'), false)
 
-      // After 3s timer expires, park restores cleanly without the stale Last segment (never frozen!)
-      await clock.advance(RESULT_MS_OK)
-      const parkRestored = getLatestStatusBarById(host, 'park')
-      assert.equal(parkRestored.text, 'Park clipboard')
-      assert.equal(parkRestored.tooltip, 'Park text from clipboard · Cut with ⌘A ⌘X, then click')
+      // After 5s timer expires, count restores cleanly without the stale Last segment (never frozen!)
+      await clock.advance(OPEN_MISS_MS)
+      const countRestored = getLatestStatusBarById(host, 'count')
+      assert.equal(countRestored.text, '1 on deck')
+      assert.equal(countRestored.tooltip?.includes(EN_GROUP_HINT), true)
+      assert.equal(countRestored.tooltip?.includes('Last 16:25:'), false)
 
       await worker.deactivate()
     }
@@ -5217,7 +2993,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       armedRejectAllCount = false
 
       assert.equal(observedCountCalls.length, 2, 'must NOT retry more than once when retry also fails')
-      assert.equal(observedCountCalls[1].tooltip, 'On Deck · No parked drafts yet')
+      assert.equal(observedCountCalls[1].tooltip, 'On Deck · No drafts parked')
       const retryLogs = worker.logs.filter((l) => l.includes('statusBar update'))
       assert.equal(retryLogs.length, 2)
       assert.match(retryLogs[0], /id=count.*code=invalid_params/)
@@ -5397,11 +3173,13 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { host }
     )
 
-    assert.equal(getLatestStatusBarById(host, 'park').text, 'Park clipboard')
-    assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest')
     assert.equal(getLatestStatusBarById(host, 'count').text, '1 on deck')
     assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('1 draft parked'), true)
     assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true)
+    assert.deepEqual(
+      getStatusBarUpdates(host).map((u) => u.id),
+      ['count']
+    )
     assert.deepEqual(host.callsOf('storage.set'), [])
     assert.deepEqual(host.callsOf('storage.delete'), [])
     assert.deepEqual(worker.logs, [])
@@ -5437,9 +3215,16 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         { host }
       )
 
-      assert.equal(getLatestStatusBarById(host, 'park').text, 'Park clipboard', tc.label)
-      assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest', tc.label)
-      assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true, tc.label)
+      assert.equal(
+        getLatestStatusBarById(host, 'count').tooltip,
+        `On Deck · No drafts parked · ${EN_GROUP_HINT}`,
+        tc.label
+      )
+      assert.deepEqual(
+        getStatusBarUpdates(host).map((u) => u.id),
+        ['count'],
+        tc.label
+      )
       assert.deepEqual(host.callsOf('storage.set'), [], `${tc.label} must not write`)
       assert.deepEqual(worker.logs, [], `${tc.label} must not log errors`)
 
@@ -5454,14 +3239,13 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }
   })
 
-  test('W2-15: across all worker tests, worker ONLY sets new inbox.* keys and ONLY deletes own older copied inbox.* keys, never writes drafts/compose/uiLocale/backups, ZERO refusals', () => {
-    assert.ok(allWorkerAudits.length >= 25, 'expected audits from all worker tests')
+  test('Y-07: across all worker tests, worker performs ZERO storage writes/deletes (not even inbox.*), ONLY updates count, runs strictly 3 fixed binaries without shell (ZERO pbpaste / clip-read.js), and leaks ZERO sensitive content', () => {
+    assert.ok(allWorkerAudits.length >= 20, `expected audits from all worker tests, got ${allWorkerAudits.length}`)
 
     const allowedMethods = new Set([
       'storage.get',
       'storage.keys',
       'storage.set',
-      'storage.delete',
       'statusBar.update'
     ])
 
@@ -5476,6 +3260,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         )
         if (call.method === 'statusBar.update') {
           const p = call.params as StatusBarUpdateParams
+          assert.equal(p.id, 'count', `${audit.name} updated non-count status bar item: ${p.id}`)
           assert.ok(
             typeof p.text === 'string' && p.text.length <= STATUS_BAR_TEXT_MAX_LENGTH,
             `${audit.name} statusBar.update text > 64: ${JSON.stringify(p.text)}`
@@ -5501,98 +3286,46 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         }
       }
 
+      // Worker MUST perform ZERO storage.set calls (only external panel test writes are allowed)
       const externalRemaining = [...audit.externalSetKeys]
       const setCalls = audit.host.callsOf('storage.set') as Array<{ key: string; value: JsonValue }>
-      const seenWorkerSetKeys = new Set<string>()
-      const workerCopiedKeys = new Set<string>()
-
       for (const call of setCalls) {
         const extIdx = externalRemaining.indexOf(call.key)
-        if (extIdx !== -1) {
-          externalRemaining.splice(extIdx, 1)
-          continue
-        }
-
-        // Must be a worker write -> strictly new inbox.* key
-        assert.equal(
-          isInboxKey(call.key),
-          true,
-          `${audit.name} wrote non-inbox key from worker: ${call.key}`
+        assert.notEqual(
+          extIdx,
+          -1,
+          `${audit.name} performed unexpected worker storage.set on key: ${call.key}`
         )
-        assert.equal(
-          seenWorkerSetKeys.has(call.key),
-          false,
-          `${audit.name} overwrote existing inbox key: ${call.key}`
-        )
-        seenWorkerSetKeys.add(call.key)
-
-        const parsed = parseInboxOp(call.value)
-        assert.ok(parsed, `${audit.name} wrote invalid inbox op under ${call.key}`)
-        if (parsed.op === 'park') {
-          assert.equal(
-            Boolean(audit.allowWorkerParkWrites),
-            true,
-            `${audit.name} wrote park inbox op unexpectedly`
-          )
-        } else if (parsed.op === 'copied') {
-          assert.equal(
-            Boolean(audit.allowWorkerCopyWrites),
-            true,
-            `${audit.name} wrote copied inbox op unexpectedly`
-          )
-          workerCopiedKeys.add(call.key)
-        }
+        externalRemaining.splice(extIdx, 1)
       }
 
+      // Worker MUST perform ZERO storage.delete calls
       const deleteCalls = audit.host.callsOf('storage.delete') as Array<{ key: string }>
-      for (const call of deleteCalls) {
-        assert.equal(
-          Boolean(audit.allowWorkerCopyWrites),
-          true,
-          `${audit.name} deleted key outside copyLatest: ${call.key}`
-        )
-        assert.equal(
-          isInboxKey(call.key),
-          true,
-          `${audit.name} deleted non-inbox key: ${call.key}`
-        )
-        assert.equal(
-          workerCopiedKeys.has(call.key),
-          true,
-          `${audit.name} deleted a key that was not a worker copied inbox key: ${call.key}`
-        )
-      }
+      assert.deepEqual(
+        deleteCalls,
+        [],
+        `${audit.name} performed unexpected worker storage.delete`
+      )
     }
-  })
 
-  test('W2-16 & W3-11: across all worker tests, every executed binary is strictly in {/usr/bin/pbcopy, /usr/bin/pbpaste, /usr/bin/osascript, <Orca.app>/Contents/Resources/bin/orca} without shell, every osascript path is strictly inside temp imagesDir, and logs contain ZERO clipboard/draft/image/path content', () => {
-    assert.ok(allRecordedCalls.length >= 25, 'expected recorded execFile calls from prior tests')
+    assert.ok(allRecordedCalls.length >= 15, `expected recorded execFile calls, got ${allRecordedCalls.length}`)
     const expectedScriptsDir = resolveDefaultScriptsDir()
-    const allowedScripts = new Set<string>([
-      path.join(expectedScriptsDir, CLIP_READ_SCRIPT),
-      path.join(expectedScriptsDir, CLIP_WRITE_SCRIPT)
-    ])
+    const expectedClipWriteScript = path.join(expectedScriptsDir, CLIP_WRITE_SCRIPT)
     const seenBinaries = new Set<string>()
     for (const call of allRecordedCalls) {
       seenBinaries.add(call.file)
       assert.ok(ALLOWED_BINARIES.has(call.file), `unexpected binary executed: ${call.file}`)
+      assert.equal(call.file.includes('pbpaste'), false, 'pbpaste must never be executed')
       assert.notEqual((call.options as Record<string, unknown>).shell, true)
       assert.equal('shell' in (call.options as Record<string, unknown>), false)
-      if (call.file === PBPASTE_PATH) {
-        assert.deepEqual(call.args, ['-Prefer', 'txt'])
-        assert.equal(call.options.timeout, PBPASTE_TIMEOUT_MS)
-        assert.equal(call.options.maxBuffer, MAX_CLIPBOARD_BYTES)
-        assert.equal(call.options.encoding, 'utf8')
-        assert.equal(call.options.env?.LANG, 'en_US.UTF-8')
-        assert.equal(call.options.env?.LC_CTYPE, 'UTF-8')
-      }
       if (call.file === OSASCRIPT_PATH) {
         assert.equal(call.args.length, 4)
         assert.equal(call.args[0], '-l')
         assert.equal(call.args[1], 'JavaScript')
-        assert.ok(
-          allowedScripts.has(call.args[2]),
-          `unexpected osascript script path: ${call.args[2]}`
+        assert.equal(
+          call.args[2],
+          expectedClipWriteScript,
+          `unexpected osascript script path (only clip-write.js allowed): ${call.args[2]}`
         )
         assert.equal(
           allTestImagesDirs.some((dir) => call.args[3].startsWith(`${dir}/`)),
@@ -5605,11 +3338,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       }
     }
     assert.ok(seenBinaries.has(PBCOPY_PATH), 'expected pbcopy to be exercised')
-    assert.ok(seenBinaries.has(PBPASTE_PATH), 'expected pbpaste to be exercised')
-    assert.ok(seenBinaries.has(OSASCRIPT_PATH), 'expected osascript to be exercised')
+    assert.ok(seenBinaries.has(OSASCRIPT_PATH), 'expected osascript clip-write.js to be exercised')
     assert.ok(seenBinaries.has(EXPECTED_CLI_PATH), 'expected Orca CLI to be exercised')
 
-    assert.ok(allSensitiveStrings.length >= 4, 'expected sensitive guard strings to be audited')
+    assert.ok(allSensitiveStrings.length >= 3, 'expected sensitive guard strings to be audited')
     for (const audit of allWorkerAudits) {
       const joined = audit.logs.join('\n')
       for (const secret of allSensitiveStrings) {

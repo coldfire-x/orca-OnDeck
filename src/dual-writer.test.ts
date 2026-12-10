@@ -27,16 +27,11 @@ import {
   type PanelController
 } from './panel/controller'
 import {
-  CLIP_READ_SCRIPT,
-  COMMAND_COPY_LATEST,
   COMMAND_OPEN,
-  COMMAND_PARK_CLIPBOARD,
   OSASCRIPT_PATH,
   PBCOPY_PATH,
-  PBPASTE_PATH,
   createWorker as createRawWorker,
   type ExecFileChild,
-  type ExecFileError,
   type ExecFileFn,
   type ExecFileOptions,
   type WorkerDeps
@@ -52,7 +47,9 @@ import {
   applyInbox,
   countParked,
   isInboxKey,
-  type DraftsData
+  makeInboxKey,
+  type DraftsData,
+  type InboxOp
 } from './model'
 import { computeSha256 } from './image-store'
 import {
@@ -60,7 +57,7 @@ import {
   ORCA_PANEL_RESULT_MAX_BYTES,
   createStrictPanelBridge,
   type StrictPanelBridge
-} from './strict-panel-bridge'
+} from './test-support/strict-panel-bridge'
 
 function validateStatusBarUpdateParams(params: unknown): void {
   if (typeof params !== 'object' || params === null || Array.isArray(params)) {
@@ -124,7 +121,7 @@ const fs = nodeFsPromises as unknown as {
   rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
 }
 const os = nodeOs as unknown as { tmpdir(): string }
-const path = nodePath as unknown as { join(...parts: string[]): string; basename(p: string): string }
+const path = nodePath as unknown as { join(...parts: string[]): string }
 
 let currentDualTestImagesDir = ''
 
@@ -204,6 +201,25 @@ function makeDraftsStorage(
   }
 }
 
+function makeLegacyParkOp(id: string, text: string, at: number): { key: string; op: InboxOp } {
+  return {
+    key: makeInboxKey(at, id),
+    op: { v: 1, op: 'park', id, text, at }
+  }
+}
+
+function makeLegacyCopiedOp(
+  id: string,
+  text: string,
+  at: number,
+  suffix = 'c1'
+): { key: string; op: InboxOp } {
+  return {
+    key: makeInboxKey(at, `${id}-${suffix}`),
+    op: { v: 1, op: 'copied', id, text, at }
+  }
+}
+
 function readStoredDrafts(host: MockHost): DraftsData {
   return host.data().storage.drafts as DraftsData
 }
@@ -224,10 +240,7 @@ function nonLocaleSetCalls(host: MockHost): Array<{ key: string; value: JsonValu
   )
 }
 
-function latestStatusBar(
-  host: MockHost,
-  id: 'park' | 'copy' | 'count'
-): StatusBarUpdate | undefined {
+function latestStatusBar(host: MockHost, id: 'count'): StatusBarUpdate | undefined {
   const updates = host.callsOf('statusBar.update') as StatusBarUpdate[]
   for (let i = updates.length - 1; i >= 0; i -= 1) {
     if (updates[i].id === id) {
@@ -251,10 +264,6 @@ class ControllableClock {
   }
 
   now = (): number => this.current
-
-  setNow(ts: number): void {
-    this.current = ts
-  }
 
   bump(ms = 10): number {
     this.current += ms
@@ -299,24 +308,10 @@ class ControllableClock {
 interface ExecDoubleController {
   execFile: ExecFileFn
   calls: RecordedExecCall[]
-  setClipboard(text: string): void
-  deferNextPbcopy(): Promise<{ release: (error?: ExecFileError | null) => void; stdinText: string }>
-  deferNextPbpaste(text: string): Promise<{ release: (overrideText?: string) => void }>
 }
 
-function createControllableExecDouble(initialClipboard = ''): ExecDoubleController {
-  let clipboardText = initialClipboard
+function createControllableExecDouble(): ExecDoubleController {
   const calls: RecordedExecCall[] = []
-
-  let pendingDeferPbcopy:
-    | ((handle: { release: (error?: ExecFileError | null) => void; stdinText: string }) => void)
-    | null = null
-
-  let pendingDeferPbpaste: {
-    text: string
-    onEntered: (handle: { release: (overrideText?: string) => void }) => void
-  } | null = null
-
   const encoder = new TextEncoder()
   const decoder = new TextDecoder('utf-8', { fatal: true })
 
@@ -331,28 +326,8 @@ function createControllableExecDouble(initialClipboard = ''): ExecDoubleControll
     calls.push(record)
 
     if (file === OSASCRIPT_PATH) {
-      const scriptArg = args[2] ?? ''
-      const out = scriptArg.endsWith(CLIP_READ_SCRIPT) ? '{"kind":"none"}' : '{"ok":true}'
       queueMicrotask(() => {
-        callback(null, out, '')
-      })
-      return { stdin: null }
-    }
-
-    if (file === PBPASTE_PATH) {
-      if (pendingDeferPbpaste) {
-        const deferred = pendingDeferPbpaste
-        pendingDeferPbpaste = null
-        deferred.onEntered({
-          release(overrideText?: string) {
-            callback(null, overrideText ?? deferred.text, '')
-          }
-        })
-        return { stdin: null }
-      }
-      const snapshot = clipboardText
-      queueMicrotask(() => {
-        callback(null, snapshot, '')
+        callback(null, '{"ok":true}', '')
       })
       return { stdin: null }
     }
@@ -379,23 +354,6 @@ function createControllableExecDouble(initialClipboard = ''): ExecDoubleControll
               offset += c.length
             }
             record.stdinText = decoder.decode(merged)
-
-            if (pendingDeferPbcopy) {
-              const notify = pendingDeferPbcopy
-              pendingDeferPbcopy = null
-              notify({
-                stdinText: record.stdinText,
-                release(error = null) {
-                  if (!error) {
-                    clipboardText = record.stdinText
-                  }
-                  callback(error, '', '')
-                }
-              })
-              return
-            }
-
-            clipboardText = record.stdinText
             queueMicrotask(() => {
               callback(null, '', '')
             })
@@ -411,24 +369,32 @@ function createControllableExecDouble(initialClipboard = ''): ExecDoubleControll
     return { stdin: null }
   }
 
+  return { execFile, calls }
+}
+
+interface StoragePeerHandle {
+  storage: StorageApi
+  writeLegacyInbox(entry: { key: string; op: InboxOp }): Promise<void>
+  dispose(): Promise<void>
+}
+
+async function mountStoragePeer(host: MockHost): Promise<StoragePeerHandle> {
+  let peerStorage!: StorageApi
+  const mounted = await mountWorker(
+    {
+      default: (orca) => {
+        peerStorage = orca.storage
+      }
+    },
+    { host, commands: [] }
+  )
   return {
-    execFile,
-    calls,
-    setClipboard(text: string) {
-      clipboardText = text
+    storage: peerStorage,
+    async writeLegacyInbox(entry) {
+      await peerStorage.set(entry.key, entry.op as unknown as JsonValue)
     },
-    deferNextPbcopy() {
-      return new Promise((resolve) => {
-        pendingDeferPbcopy = resolve
-      })
-    },
-    deferNextPbpaste(text: string) {
-      return new Promise((resolve) => {
-        pendingDeferPbpaste = {
-          text,
-          onEntered: resolve
-        }
-      })
+    async dispose() {
+      await mounted.deactivate()
     }
   }
 }
@@ -520,7 +486,6 @@ async function mountPanelOnHost(options: {
 async function mountSharedPair(options?: {
   storage?: Record<string, JsonValue>
   results?: Record<string, unknown>
-  clipboard?: string
   locale?: string
   initialTime?: number
   panelInitialTime?: number
@@ -532,6 +497,7 @@ async function mountSharedPair(options?: {
   worker: TestWorker
   panel: PanelController
   bridge: StrictPanelBridge
+  peer: StoragePeerHandle
   exec: ExecDoubleController
   clock: ControllableClock
   panelClock: ControllableClock
@@ -543,7 +509,7 @@ async function mountSharedPair(options?: {
   const panelClock = options?.sharedClock
     ? clock
     : new ControllableClock(options?.panelInitialTime ?? t0)
-  const exec = createControllableExecDouble(options?.clipboard ?? '')
+  const exec = createControllableExecDouble()
 
   let workerRef: TestWorker | null = null
   const host = mockHost({
@@ -568,9 +534,10 @@ async function mountSharedPair(options?: {
   const mountW = async () =>
     mountWorker(workerMod, {
       host,
-      commands: [COMMAND_OPEN, COMMAND_PARK_CLIPBOARD, COMMAND_COPY_LATEST]
+      commands: [COMMAND_OPEN]
     })
 
+  const peer = await mountStoragePeer(host)
   let worker: TestWorker
   let panelHandle: MountedPanelHandle
   if (options?.mountPanelFirst) {
@@ -603,25 +570,98 @@ async function mountSharedPair(options?: {
     worker,
     panel: panelHandle.controller,
     bridge: panelHandle.bridge,
+    peer,
     exec,
     clock,
     panelClock,
     async cleanup() {
       await panelHandle.dispose()
+      await peer.dispose()
       await worker.deactivate()
     }
   }
 }
 
-describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
-  test('D-01: panel idle + parkClipboard merges once and deletes inbox; write-failure retry keeps key and merges both; in-flight change serializes without concurrent drafts writes', async () => {
-    // Part 1: Normal idle panel + status bar parkClipboard -> drafts written once, inbox deleted, N consistent.
+describe('On Deck v0.3.2 cross-mounted legacy inbox merge & panel/worker integration (D-01 ~ D-10, Y-01, Y-04, Y-08)', () => {
+  test('Y-08: pre-seeded 3 legacy inbox park ops + 1 legacy inbox copied op are counted by worker immediately, then merged & deleted on panel open while preserving copiedAt badge', async () => {
+    const t0 = 1_760_000_000_000
+    const p1 = makeLegacyParkOp('legacy-1', 'Legacy draft one', t0 - 30_000)
+    const p2 = makeLegacyParkOp('legacy-2', 'Legacy draft two', t0 - 20_000)
+    const p3 = makeLegacyParkOp('legacy-3', 'Legacy draft three (latest)', t0 - 10_000)
+    const c2 = makeLegacyCopiedOp('legacy-2', 'Legacy draft two', t0 - 5_000)
+
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        uiLocale: { v: 2, locale: 'en' },
+        drafts: makeDraftsStorage([makeDraft('d-0', 'Existing draft', t0 - 60_000)]),
+        [p1.key]: p1.op as unknown as JsonValue,
+        [p2.key]: p2.op as unknown as JsonValue,
+        [p3.key]: p3.op as unknown as JsonValue,
+        [c2.key]: c2.op as unknown as JsonValue
+      }
+    })
+
+    const clock = new ControllableClock(t0)
+    const exec = createControllableExecDouble()
+    const worker = await mountWorker(
+      createWorker({
+        execFile: exec.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host, commands: [COMMAND_OPEN] }
+    )
+
+    // 1) Before panel opens: worker counts all 4 drafts (1 existing + 3 legacy park ops) & shows latest preview, ZERO writes!
+    const countBefore = latestStatusBar(host, 'count')
+    assert.equal(countBefore?.text, '4 on deck')
+    assert.equal(countBefore?.tooltip?.includes('4 drafts parked'), true)
+    assert.equal(countBefore?.tooltip?.includes('Latest: Legacy draft three (late…'), true)
+    assert.deepEqual(host.callsOf('storage.set'), [])
+    assert.deepEqual(host.callsOf('storage.delete'), [])
+    assert.equal(listInboxKeys(host).length, 4)
+
+    // 2) Panel opens -> merges all 4 legacy ops into drafts, deletes all 4 inbox.* keys, count stays "4 on deck", legacy-2 keeps copiedAt!
+    const panelHandle = await mountPanelOnHost({
+      host,
+      locale: 'en',
+      getWorker: () => worker,
+      panelClock: clock
+    })
+    await flushMicrotasks(24)
+    await panelHandle.controller.settled()
+
+    assertCleanWorker(worker, 'Y-08 after merge')
+    assert.deepEqual(listInboxKeys(host), [], 'all 4 legacy inbox keys deleted after merge')
+    assert.equal(draftsSetCalls(host).length, 1, 'panel merges all legacy ops in one drafts write')
+
+    const stored = readStoredDrafts(host)
+    assert.deepEqual(
+      stored.items.map((i) => i.id),
+      ['legacy-3', 'legacy-2', 'legacy-1', 'd-0']
+    )
+    const copiedItem = stored.items.find((i) => i.id === 'legacy-2')!
+    assert.equal(copiedItem.copiedAt, t0 - 5_000, 'legacy copied op preserves copiedAt badge')
+    assert.equal(stored.items.find((i) => i.id === 'legacy-3')?.copiedAt, undefined)
+    assert.equal(stored.items.find((i) => i.id === 'legacy-1')?.copiedAt, undefined)
+
+    assert.equal(countParked(panelHandle.controller.getState().drafts), 4)
+    assert.equal(latestStatusBar(host, 'count')?.text, '4 on deck')
+
+    await panelHandle.dispose()
+    await worker.deactivate()
+  })
+
+  test('D-01: panel idle + legacy inbox merges once and deletes inbox; write-failure retry keeps key and merges both; in-flight change serializes without concurrent drafts writes', async () => {
+    // Part 1: Idle panel + incoming legacy inbox park -> drafts written once, inbox deleted, N consistent.
     const t0 = Date.now()
     const pair = await mountSharedPair({
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '原有草稿', t0 - 10 * MIN)])
       },
-      clipboard: '状态栏停放的第一条  \n',
       initialTime: t0
     })
 
@@ -630,28 +670,26 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     assert.equal(countParked(pair.panel.getState().drafts), 1)
     assert.equal(latestStatusBar(pair.host, 'count')?.text, '1 on deck')
 
-    await pair.worker.command(COMMAND_PARK_CLIPBOARD)
+    await pair.peer.writeLegacyInbox(makeLegacyParkOp('w-1', '遗留收件箱的第一条', t0))
     await flushMicrotasks(24)
     await pair.panel.settled()
 
-    assertCleanWorker(pair.worker, 'D-01 after park')
+    assertCleanWorker(pair.worker, 'D-01 after merge')
     assert.equal(draftsSetCalls(pair.host).length, 1, 'panel merges into drafts exactly once')
     assert.deepEqual(listInboxKeys(pair.host), [], 'inbox key deleted after merge')
     const stored1 = readStoredDrafts(pair.host)
     assert.equal(stored1.items.length, 2)
-    assert.equal(stored1.items[0].text, '状态栏停放的第一条')
+    assert.equal(stored1.items[0].text, '遗留收件箱的第一条')
     assert.equal(stored1.items[1].id, 'd-0')
     assert.equal(countParked(pair.panel.getState().drafts), 2)
     assert.equal(latestStatusBar(pair.host, 'count')?.text, '2 on deck')
-    assert.equal(latestStatusBar(pair.host, 'park')?.text, '已停放')
-    assert.equal(latestStatusBar(pair.host, 'park')?.tone, 'success')
 
     await pair.cleanup()
 
-    // Part 2 (a): Merge drafts write fails once -> inbox key NOT deleted; second parkClipboard arrives -> next merge applies BOTH together!
+    // Part 2 (a): Merge drafts write fails once -> inbox key NOT deleted; second legacy inbox arrives -> next merge applies BOTH together!
     const tFail = Date.now()
-    const execFail = createControllableExecDouble('失败重试第一条')
     const clockFail = new ControllableClock(tFail)
+    const execFail = createControllableExecDouble()
 
     const hostFail = mockHost({
       capabilities: ['storage:own'],
@@ -661,19 +699,17 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       }
     })
 
-    const workerFailMod = createWorker({
-      execFile: execFail.execFile,
-      getExecPath: () => DEFAULT_EXEC_PATH,
-      getSystemLocale: () => 'zh-CN',
-      getEnv: () => ({}),
-      now: clockFail.now,
-      setTimeout: clockFail.setTimeout,
-      clearTimeout: clockFail.clearTimeout
-    })
-    const workerFail = await mountWorker(workerFailMod, {
-      host: hostFail,
-      commands: [COMMAND_OPEN, COMMAND_PARK_CLIPBOARD, COMMAND_COPY_LATEST]
-    })
+    const peerFail = await mountStoragePeer(hostFail)
+    const workerFail = await mountWorker(
+      createWorker({
+        execFile: execFail.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clockFail.now,
+        setTimeout: clockFail.setTimeout,
+        clearTimeout: clockFail.clearTimeout
+      }),
+      { host: hostFail, commands: [COMMAND_OPEN] }
+    )
     const panelFail = await mountPanelOnHost({
       host: hostFail,
       locale: 'zh-CN',
@@ -696,7 +732,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       return { keys }
     })
 
-    await workerFail.command(COMMAND_PARK_CLIPBOARD)
+    await peerFail.writeLegacyInbox(makeLegacyParkOp('w-fail-1', '失败重试第一条', tFail))
     await flushMicrotasks(24)
     await panelFail.controller.settled()
 
@@ -709,31 +745,30 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
 
     const persistedAfterFail = hostFail.data().storage as Record<string, JsonValue>
     await panelFail.dispose()
+    await peerFail.dispose()
     await workerFail.deactivate()
 
-    // Storage recovers: a second parkClipboard arrives while first inbox key is pending -> next merge applies BOTH in ONE write!
-    clockFail.bump(50)
-    execFail.setClipboard('失败重试第二条')
+    // Storage recovers with a second pending legacy inbox key -> next merge applies BOTH in ONE write!
+    const secondLegacy = makeLegacyParkOp('w-fail-2', '失败重试第二条', tFail + 50)
     const hostRecover = mockHost({
       capabilities: ['storage:own'],
-      storage: { ...persistedAfterFail }
+      storage: {
+        ...persistedAfterFail,
+        [secondLegacy.key]: secondLegacy.op as unknown as JsonValue
+      }
     })
-    const workerRecoverMod = createWorker({
-      execFile: execFail.execFile,
-      getExecPath: () => DEFAULT_EXEC_PATH,
-      getSystemLocale: () => 'zh-CN',
-      getEnv: () => ({}),
-      now: clockFail.now,
-      setTimeout: clockFail.setTimeout,
-      clearTimeout: clockFail.clearTimeout
-    })
-    const workerRecover = await mountWorker(workerRecoverMod, {
-      host: hostRecover,
-      commands: [COMMAND_OPEN, COMMAND_PARK_CLIPBOARD, COMMAND_COPY_LATEST]
-    })
-    await workerRecover.command(COMMAND_PARK_CLIPBOARD)
-    await flushMicrotasks(16)
+    const workerRecover = await mountWorker(
+      createWorker({
+        execFile: execFail.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clockFail.now,
+        setTimeout: clockFail.setTimeout,
+        clearTimeout: clockFail.clearTimeout
+      }),
+      { host: hostRecover, commands: [COMMAND_OPEN] }
+    )
     assert.equal(listInboxKeys(hostRecover).length, 2)
+    assert.equal(latestStatusBar(hostRecover, 'count')?.text, '3 on deck')
 
     const panelRecover = await mountPanelOnHost({
       host: hostRecover,
@@ -762,7 +797,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     let releaseFirstMergeKeys: (() => void) | null = null
     let panelKeysSeen = 0
     let hostSerial!: MockHost
-    const execSerial = createControllableExecDouble('串行第一条')
+    const execSerial = createControllableExecDouble()
     const clockSerial = new ControllableClock(tSerial)
 
     hostSerial = mockHost({
@@ -773,27 +808,23 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       }
     })
 
-    const workerSerialMod = createWorker({
-      execFile: execSerial.execFile,
-      getExecPath: () => DEFAULT_EXEC_PATH,
-      getSystemLocale: () => 'zh-CN',
-      getEnv: () => ({}),
-      now: clockSerial.now,
-      setTimeout: clockSerial.setTimeout,
-      clearTimeout: clockSerial.clearTimeout
-    })
-
-    // Mount panel first, then worker.
+    const peerSerial = await mountStoragePeer(hostSerial)
     let workerSerialRef: TestWorker | null = null
     const panelSerial = await mountPanelOnHost({
       host: hostSerial,
       locale: 'zh-CN',
       getWorker: () => workerSerialRef
     })
-    const workerSerial = await mountWorker(workerSerialMod, {
-      host: hostSerial,
-      commands: [COMMAND_OPEN, COMMAND_PARK_CLIPBOARD, COMMAND_COPY_LATEST]
-    })
+    const workerSerial = await mountWorker(
+      createWorker({
+        execFile: execSerial.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clockSerial.now,
+        setTimeout: clockSerial.setTimeout,
+        clearTimeout: clockSerial.clearTimeout
+      }),
+      { host: hostSerial, commands: [COMMAND_OPEN] }
+    )
     workerSerialRef = workerSerial
     await flushMicrotasks()
 
@@ -817,17 +848,15 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     })
 
     suspendFirstMergeKeys = true
-    const cmd1 = workerSerial.command(COMMAND_PARK_CLIPBOARD)
+    await peerSerial.writeLegacyInbox(makeLegacyParkOp('w-s1', '串行第一条', tSerial))
     await suspendedPromise
     await sleep(10)
     assert.ok(releaseFirstMergeKeys, 'Pass 1 should be suspended in flight')
     assert.equal(draftsSetCalls(hostSerial).length, 0)
 
-    // While Pass 1 is suspended, worker parks a SECOND draft!
+    // While Pass 1 is suspended, a SECOND legacy inbox entry arrives!
     suspendFirstMergeKeys = false
-    clockSerial.bump(50)
-    execSerial.setClipboard('串行第二条')
-    const cmd2 = workerSerial.command(COMMAND_PARK_CLIPBOARD)
+    await peerSerial.writeLegacyInbox(makeLegacyParkOp('w-s2', '串行第二条', tSerial + 50))
     await sleep(15)
 
     assert.equal(draftsSetCalls(hostSerial).length, 0, 'Pass 2 must NOT write while Pass 1 holds single-flight lock')
@@ -836,8 +865,6 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     const release = releaseFirstMergeKeys as (() => void) | null
     assert.ok(release)
     release()
-    await cmd1
-    await cmd2
     await sleep(25)
     await flushMicrotasks(24)
     await panelSerial.controller.settled()
@@ -858,10 +885,11 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     assert.equal(latestStatusBar(hostSerial, 'count')?.text, '3 on deck')
 
     await panelSerial.dispose()
+    await peerSerial.dispose()
     await workerSerial.deactivate()
   })
 
-  test('D-02: panel editing item #2 (unsaved before debounce) + parkClipboard saves BOTH and keeps edit open with timer cleared; copyLatest on edited item skips stale copied op', async () => {
+  test('D-02: panel editing item #2 (unsaved before debounce) + legacy inbox merge saves BOTH and keeps edit open with timer cleared; stale copied op skips edited item', async () => {
     const t0 = Date.now()
     const pair = await mountSharedPair({
       storage: {
@@ -870,7 +898,6 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
           makeDraft('d-2', '第二条原文', t0 - 10 * MIN)
         ])
       },
-      clipboard: '编辑期间状态栏停放的新草稿',
       initialTime: t0
     })
 
@@ -880,12 +907,12 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     assert.equal(pair.panel.getState().editSaveState, 'saving')
     assert.equal(draftsSetCalls(pair.host).length, 0)
 
-    // Status bar parks a new draft while d-2 is dirty in memory.
-    await pair.worker.command(COMMAND_PARK_CLIPBOARD)
+    // Legacy inbox entry arrives while d-2 is dirty in memory.
+    await pair.peer.writeLegacyInbox(makeLegacyParkOp('w-edit-1', '编辑期间合并的新草稿', t0))
     await flushMicrotasks(24)
     await pair.panel.settled()
 
-    assertCleanWorker(pair.worker, 'D-02 park during edit')
+    assertCleanWorker(pair.worker, 'D-02 merge during edit')
     assert.equal(pair.panel.getState().editingId, 'd-2', 'edit box must remain open')
     assert.equal(pair.panel.getState().editSaveState, 'saved')
     assert.deepEqual(listInboxKeys(pair.host), [])
@@ -894,7 +921,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     const afterPark = readStoredDrafts(pair.host)
     assert.deepEqual(
       afterPark.items.map((i) => i.text),
-      ['编辑期间状态栏停放的新草稿', '第一条旧草稿', '第二条原文·未保存的编辑']
+      ['编辑期间合并的新草稿', '第一条旧草稿', '第二条原文·未保存的编辑']
     )
 
     // Advancing past debounce MUST NOT trigger a second redundant drafts write.
@@ -902,67 +929,57 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await pair.panel.settled()
     assert.equal(draftsSetCalls(pair.host).length, 1)
 
-    // Subcase B: Edit latest item (items[0]) without waiting for debounce, then status bar runs copyLatest.
+    // Subcase B: Edit latest item (items[0]) without waiting for debounce, then a stale copied op arrives.
     const latestId = afterPark.items[0].id
     await pair.panel.startEdit(latestId)
-    pair.panel.onEditChange(latestId, '编辑期间状态栏停放的新草稿·刚改的字')
+    pair.panel.onEditChange(latestId, '编辑期间合并的新草稿·刚改的字')
     assert.equal(pair.panel.getState().editSaveState, 'saving')
 
-    pair.clock.bump(100)
-    await pair.worker.command(COMMAND_COPY_LATEST)
+    await pair.peer.writeLegacyInbox(
+      makeLegacyCopiedOp(latestId, '编辑期间合并的新草稿', t0 + 100)
+    )
     await flushMicrotasks(24)
     await pair.panel.settled()
 
-    assertCleanWorker(pair.worker, 'D-02 copyLatest while editing latest')
-    assert.equal(
-      pair.exec.calls.filter((c) => c.file === PBCOPY_PATH)[0]?.stdinText,
-      '编辑期间状态栏停放的新草稿'
-    )
+    assertCleanWorker(pair.worker, 'D-02 stale copied op while editing latest')
     assert.equal(pair.panel.getState().editingId, latestId)
     assert.equal(pair.panel.getState().editSaveState, 'saved')
     assert.deepEqual(listInboxKeys(pair.host), [])
 
     const afterStaleCopy = readStoredDrafts(pair.host)
     const editedItem = afterStaleCopy.items.find((i) => i.id === latestId)!
-    assert.equal(editedItem.text, '编辑期间状态栏停放的新草稿·刚改的字')
+    assert.equal(editedItem.text, '编辑期间合并的新草稿·刚改的字')
     assert.equal(editedItem.copiedAt, undefined, 'edited item MUST NOT receive copiedAt from stale copied op')
 
     await pair.cleanup()
   })
 
-  test('D-03: panel park and status bar parkClipboard triggered concurrently -> BOTH drafts survive ordered by parkedAt', async () => {
-    // Subcase A: T_worker > T_panel
+  test('D-03: panel park and legacy inbox park in BOTH timestamp orderings -> BOTH drafts survive ordered by parkedAt', async () => {
+    // Subcase A: T_inbox > T_panel
     const t0 = Date.now()
     const pairA = await mountSharedPair({
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '初始旧草稿', t0 - 10 * MIN)])
       },
-      clipboard: '状态栏并发停放A',
       initialTime: t0 + 500,
       panelInitialTime: t0
     })
 
     pairA.panel.onComposerChange('面板并发停放A')
-    const deferredPaste = pairA.exec.deferNextPbpaste('状态栏并发停放A')
-    const workerCmd = pairA.worker.command(COMMAND_PARK_CLIPBOARD)
-    const pasteHandle = await deferredPaste
-
     await pairA.panel.park()
     await pairA.panel.settled()
     assert.equal(readStoredDrafts(pairA.host).items.length, 2)
 
-    pasteHandle.release()
-    await workerCmd
+    await pairA.peer.writeLegacyInbox(makeLegacyParkOp('w-a', '收件箱并发停放A', t0 + 500))
     await flushMicrotasks(24)
     await pairA.panel.settled()
 
     assertCleanWorker(pairA.worker, 'D-03 subcase A')
     assert.deepEqual(listInboxKeys(pairA.host), [])
     const storedA = readStoredDrafts(pairA.host)
-    assert.equal(storedA.items.length, 3)
     assert.deepEqual(
       storedA.items.map((i) => i.text),
-      ['状态栏并发停放A', '面板并发停放A', '初始旧草稿']
+      ['收件箱并发停放A', '面板并发停放A', '初始旧草稿']
     )
     assert.ok(storedA.items[0].parkedAt > storedA.items[1].parkedAt)
     assert.ok(storedA.items[1].parkedAt > storedA.items[2].parkedAt)
@@ -970,27 +987,21 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     assert.equal(latestStatusBar(pairA.host, 'count')?.text, '3 on deck')
     await pairA.cleanup()
 
-    // Subcase B: T_worker < T_panel
+    // Subcase B: T_inbox < T_panel
     const t1 = Date.now()
     const pairB = await mountSharedPair({
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '初始旧草稿', t1 - 10 * MIN)])
       },
-      clipboard: '状态栏较早时间戳B',
       initialTime: t1 - 2000,
       panelInitialTime: t1
     })
 
     pairB.panel.onComposerChange('面板较晚时间戳B')
-    const deferredPasteB = pairB.exec.deferNextPbpaste('状态栏较早时间戳B')
-    const workerCmdB = pairB.worker.command(COMMAND_PARK_CLIPBOARD)
-    const pasteHandleB = await deferredPasteB
-
     await pairB.panel.park()
     await pairB.panel.settled()
 
-    pasteHandleB.release()
-    await workerCmdB
+    await pairB.peer.writeLegacyInbox(makeLegacyParkOp('w-b', '收件箱较早时间戳B', t1 - 2000))
     await flushMicrotasks(24)
     await pairB.panel.settled()
 
@@ -999,7 +1010,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     const storedB = readStoredDrafts(pairB.host)
     assert.deepEqual(
       storedB.items.map((i) => i.text),
-      ['面板较晚时间戳B', '状态栏较早时间戳B', '初始旧草稿']
+      ['面板较晚时间戳B', '收件箱较早时间戳B', '初始旧草稿']
     )
     assert.ok(storedB.items[0].parkedAt > storedB.items[1].parkedAt)
     assert.ok(storedB.items[1].parkedAt > storedB.items[2].parkedAt)
@@ -1008,8 +1019,8 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await pairB.cleanup()
   })
 
-  test('D-04: panel delete item #1 and status bar copyLatest on item #1 in BOTH orderings never resurrect deleted item', async () => {
-    // Ordering 1: Delete BEFORE merge
+  test('D-04: panel delete item #1 and legacy copied op on item #1 in BOTH orderings never resurrect deleted item', async () => {
+    // Ordering 1: Delete BEFORE copied op merges
     const t0 = Date.now()
     const pair1 = await mountSharedPair({
       storage: {
@@ -1021,11 +1032,6 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       initialTime: t0
     })
 
-    const deferredCopy = pair1.exec.deferNextPbcopy()
-    const copyCmd = pair1.worker.command(COMMAND_COPY_LATEST)
-    const copyHandle = await deferredCopy
-    assert.equal(copyHandle.stdinText, '最新一条待删又被复制')
-
     await pair1.panel.deleteItem('d-1')
     assert.deepEqual(
       readStoredDrafts(pair1.host).items.map((i) => i.id),
@@ -1033,8 +1039,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     )
     const draftsWritesBeforeCopiedMerge = draftsSetCalls(pair1.host).length
 
-    copyHandle.release(null)
-    await copyCmd
+    await pair1.peer.writeLegacyInbox(makeLegacyCopiedOp('d-1', '最新一条待删又被复制', t0))
     await flushMicrotasks(24)
     await pair1.panel.settled()
 
@@ -1053,7 +1058,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     assert.equal(latestStatusBar(pair1.host, 'count')?.text, '1 on deck')
     await pair1.cleanup()
 
-    // Ordering 2: Merge BEFORE delete
+    // Ordering 2: Copied op merges BEFORE delete
     const t1 = Date.now()
     const pair2 = await mountSharedPair({
       storage: {
@@ -1065,7 +1070,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       initialTime: t1
     })
 
-    await pair2.worker.command(COMMAND_COPY_LATEST)
+    await pair2.peer.writeLegacyInbox(makeLegacyCopiedOp('d-1', '先合并复制标记再删除', t1))
     await flushMicrotasks(24)
     await pair2.panel.settled()
 
@@ -1093,7 +1098,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await pair2.cleanup()
   })
 
-  test('D-05 (blocker): panel delete -> status bar parkClipboard (merged) -> panel Undo restores deleted item at original position AND keeps status-bar-parked item without regenerating inbox keys', async () => {
+  test('D-05 (blocker): panel delete -> legacy inbox park (merged) -> panel Undo restores deleted item at original position AND keeps merged inbox item without regenerating inbox keys', async () => {
     const t0 = Date.now()
     const pair = await mountSharedPair({
       storage: {
@@ -1103,7 +1108,6 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
           makeDraft('d-3', '第三条', t0 - 15 * MIN)
         ])
       },
-      clipboard: '删除后状态栏停放的阻断级测试草稿',
       initialTime: t0
     })
 
@@ -1116,22 +1120,17 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     )
     assert.equal(latestStatusBar(pair.host, 'count')?.text, '2 on deck')
 
-    const inboxSetsBefore = (pair.host.callsOf('storage.set') as Array<{ key: string }>).filter(
-      (c) => isInboxKey(c.key)
-    ).length
-    await pair.worker.command(COMMAND_PARK_CLIPBOARD)
+    await pair.peer.writeLegacyInbox(makeLegacyParkOp('w-d5', '删除后合并的阻断级测试草稿', t0))
     await flushMicrotasks(24)
     await pair.panel.settled()
 
-    assertCleanWorker(pair.worker, 'D-05 after status bar park')
+    assertCleanWorker(pair.worker, 'D-05 after inbox merge')
     assert.deepEqual(listInboxKeys(pair.host), [])
-    const inboxSetsAfterPark = (pair.host.callsOf('storage.set') as Array<{ key: string }>).filter(
+    assert.equal(pair.panel.getState().canUndo, true)
+    const inboxSetsAfterMerge = (pair.host.callsOf('storage.set') as Array<{ key: string }>).filter(
       (c) => isInboxKey(c.key)
     ).length
-    assert.equal(inboxSetsAfterPark, inboxSetsBefore + 1)
-    assert.equal(pair.panel.getState().canUndo, true)
-    const parkedWorkerId = readStoredDrafts(pair.host).items[0].id
-    assert.equal(readStoredDrafts(pair.host).items[0].text, '删除后状态栏停放的阻断级测试草稿')
+    assert.equal(readStoredDrafts(pair.host).items[0].id, 'w-d5')
     assert.equal(countParked(pair.panel.getState().drafts), 3)
     assert.equal(latestStatusBar(pair.host, 'count')?.text, '3 on deck')
 
@@ -1143,22 +1142,22 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     const finalDrafts = readStoredDrafts(pair.host)
     assert.deepEqual(
       finalDrafts.items.map((i) => i.id),
-      [parkedWorkerId, 'd-1', 'd-2', 'd-3']
+      ['w-d5', 'd-1', 'd-2', 'd-3']
     )
-    assert.equal(finalDrafts.items[0].text, '删除后状态栏停放的阻断级测试草稿')
+    assert.equal(finalDrafts.items[0].text, '删除后合并的阻断级测试草稿')
     assert.deepEqual(finalDrafts.deleted, [])
     assert.deepEqual(listInboxKeys(pair.host), [])
     const inboxSetsAfterUndo = (pair.host.callsOf('storage.set') as Array<{ key: string }>).filter(
       (c) => isInboxKey(c.key)
     ).length
-    assert.equal(inboxSetsAfterUndo, inboxSetsAfterPark)
+    assert.equal(inboxSetsAfterUndo, inboxSetsAfterMerge)
     assert.equal(countParked(pair.panel.getState().drafts), 4)
     assert.equal(latestStatusBar(pair.host, 'count')?.text, '4 on deck')
 
     await pair.cleanup()
   })
 
-  test('D-06: panel Clear copied -> status bar parkClipboard + copyLatest -> panel Undo restores cleared items with original copiedAt AND keeps new item with copiedAt; external drafts write drops undo snapshot', async () => {
+  test('D-06: panel Clear copied -> legacy inbox park + copied -> panel Undo restores cleared items with original copiedAt AND keeps new item with copiedAt; external drafts write drops undo snapshot', async () => {
     const t0 = Date.now()
     const copiedAt1 = t0 - 2 * MIN
     const copiedAt3 = t0 - 4 * MIN
@@ -1170,7 +1169,6 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
           makeDraft('d-3', '已复制三', t0 - 30 * MIN, copiedAt3)
         ])
       },
-      clipboard: '清除后状态栏停放并复制的草稿',
       initialTime: t0
     })
 
@@ -1182,20 +1180,20 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       ['d-2']
     )
 
-    const parkAt = pair.clock.bump(100)
-    await pair.worker.command(COMMAND_PARK_CLIPBOARD)
+    const parkAt = t0 + 100
+    const copyAt = t0 + 300
+    await pair.peer.writeLegacyInbox(makeLegacyParkOp('w-d6', '清除后合并并复制的草稿', parkAt))
     await flushMicrotasks(24)
     await pair.panel.settled()
 
-    const copyAt = pair.clock.bump(200)
-    await pair.worker.command(COMMAND_COPY_LATEST)
+    await pair.peer.writeLegacyInbox(makeLegacyCopiedOp('w-d6', '清除后合并并复制的草稿', copyAt))
     await flushMicrotasks(24)
     await pair.panel.settled()
 
-    assertCleanWorker(pair.worker, 'D-06 after park + copyLatest')
+    assertCleanWorker(pair.worker, 'D-06 after park + copied merge')
     assert.deepEqual(listInboxKeys(pair.host), [])
     assert.equal(pair.panel.getState().canUndo, true)
-    const newWorkerId = readStoredDrafts(pair.host).items[0].id
+    assert.equal(readStoredDrafts(pair.host).items[0].id, 'w-d6')
     assert.equal(readStoredDrafts(pair.host).items[0].parkedAt, parkAt)
     assert.equal(readStoredDrafts(pair.host).items[0].copiedAt, copyAt)
 
@@ -1207,7 +1205,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     const afterUndo = readStoredDrafts(pair.host)
     assert.deepEqual(
       afterUndo.items.map((i) => i.id),
-      [newWorkerId, 'd-1', 'd-2', 'd-3']
+      ['w-d6', 'd-1', 'd-2', 'd-3']
     )
     assert.equal(afterUndo.items[0].copiedAt, copyAt)
     assert.equal(afterUndo.items[1].copiedAt, copiedAt1)
@@ -1221,16 +1219,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await pair.panel.deleteItem('d-2')
     assert.equal(pair.panel.getState().canUndo, true)
 
-    let remoteStorage!: StorageApi
-    const remoteWindow = await mountWorker(
-      {
-        default: (orca) => {
-          remoteStorage = orca.storage
-        }
-      },
-      { host: pair.host, commands: [] }
-    )
-    await remoteStorage.set(
+    await pair.peer.storage.set(
       'drafts',
       makeDraftsStorage([makeDraft('d-remote', '另一窗口覆盖写入', t0 + 1000)])
     )
@@ -1243,29 +1232,27 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       ['d-remote']
     )
 
-    await remoteWindow.deactivate()
     await pair.cleanup()
   })
 
-  test('D-07: panel top composer has unparked text + status bar parkClipboard -> compose untouched and new item appears at top of items', async () => {
+  test('D-07: panel top composer has unparked text + legacy inbox merge -> compose untouched and new item appears at top of items', async () => {
     const t0 = Date.now()
     const pair = await mountSharedPair({
       storage: {
         compose: { v: 1, text: '顶部输入框里还没停放的草稿', updatedAt: t0 - MIN },
         drafts: makeDraftsStorage([makeDraft('d-1', '已停放旧草稿', t0 - 5 * MIN)])
       },
-      clipboard: '状态栏停放来的新条目',
       initialTime: t0
     })
 
     pair.panel.onComposerChange('顶部输入框里还没停放的草稿·继续输入中')
     assert.equal(pair.panel.getState().composerText, '顶部输入框里还没停放的草稿·继续输入中')
 
-    await pair.worker.command(COMMAND_PARK_CLIPBOARD)
+    await pair.peer.writeLegacyInbox(makeLegacyParkOp('w-d7', '收件箱合并来的新条目', t0))
     await flushMicrotasks(24)
     await pair.panel.settled()
 
-    assertCleanWorker(pair.worker, 'D-07 after parkClipboard')
+    assertCleanWorker(pair.worker, 'D-07 after merge')
     assert.deepEqual(listInboxKeys(pair.host), [])
     assert.equal(pair.panel.getState().composerText, '顶部输入框里还没停放的草稿·继续输入中')
     assert.deepEqual(pair.host.data().storage.compose, {
@@ -1277,7 +1264,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     const stored = readStoredDrafts(pair.host)
     assert.deepEqual(
       stored.items.map((i) => i.text),
-      ['状态栏停放来的新条目', '已停放旧草稿']
+      ['收件箱合并来的新条目', '已停放旧草稿']
     )
     assert.equal(countParked(pair.panel.getState().drafts), 2)
     assert.equal(latestStatusBar(pair.host, 'count')?.text, '2 on deck')
@@ -1285,7 +1272,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await pair.cleanup()
   })
 
-  test('D-08: drafts read errors -> panel stays in loadError without merging, worker writes ZERO keys (停放失败/复制失败), existing inbox key and stored value untouched', async () => {
+  test('D-08: drafts read errors -> panel stays in loadError without merging, worker writes ZERO keys, existing inbox key and stored value untouched', async () => {
     const t0 = Date.now()
     const existingInboxKey = `inbox.${t0 - 1000}-w-keep`
     const existingInboxValue: JsonValue = {
@@ -1318,23 +1305,12 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
           return { value: null }
         }
       },
-      clipboard: '不应该被写入的剪贴板内容',
       initialTime: t0
     })
 
     assertCleanWorker(pair.worker, 'D-08 worker init')
     assert.equal(pair.panel.getState().loadState, 'loadError')
-
-    await pair.worker.command(COMMAND_PARK_CLIPBOARD)
-    await flushMicrotasks(16)
-    assert.equal(latestStatusBar(pair.host, 'park')?.text, '停放失败')
-    assert.equal(latestStatusBar(pair.host, 'park')?.tone, 'danger')
-
-    await pair.worker.command(COMMAND_COPY_LATEST)
-    await flushMicrotasks(16)
-    await pair.panel.settled()
-    assert.equal(latestStatusBar(pair.host, 'copy')?.text, '复制失败')
-    assert.equal(latestStatusBar(pair.host, 'copy')?.tone, 'danger')
+    assert.equal(latestStatusBar(pair.host, 'count')?.text, '')
 
     assert.deepEqual(pair.host.callsOf('storage.set'), [])
     assert.deepEqual(pair.host.callsOf('storage.delete'), [])
@@ -1345,7 +1321,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await pair.cleanup()
   })
 
-  test('D-09: corrupt drafts ({v:9}) + 1 valid inbox + 1 malformed inbox -> worker parkClipboard writes nothing; then panel mounts -> backs up {v:9} verbatim first, resets, merges valid inbox, leaves malformed inbox untouched', async () => {
+  test('D-09: corrupt drafts ({v:9}) + 1 valid inbox + 1 malformed inbox -> worker writes nothing; then panel mounts -> backs up {v:9} verbatim first, resets, merges valid inbox, leaves malformed inbox untouched', async () => {
     const t0 = Date.now()
     const validKey = `inbox.${t0 - 500}-w-valid`
     const badKey = `inbox.${t0 - 400}-w-bad`
@@ -1359,7 +1335,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     const badOp: JsonValue = { v: 99, op: 'bogus', broken: true }
 
     const clock = new ControllableClock(t0)
-    const exec = createControllableExecDouble('尝试在坏值上停放的文本')
+    const exec = createControllableExecDouble()
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: {
@@ -1370,28 +1346,21 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       }
     })
 
-    const workerMod = createWorker({
-      execFile: exec.execFile,
-      getExecPath: () => DEFAULT_EXEC_PATH,
-      getSystemLocale: () => 'zh-CN',
-      getEnv: () => ({}),
-      now: clock.now,
-      setTimeout: clock.setTimeout,
-      clearTimeout: clock.clearTimeout
-    })
-
-    // 1. Mount ONLY worker first
-    const worker = await mountWorker(workerMod, {
-      host,
-      commands: [COMMAND_OPEN, COMMAND_PARK_CLIPBOARD, COMMAND_COPY_LATEST]
-    })
+    // 1. Mount ONLY worker first -> writes nothing and treats corrupt drafts as empty count
+    const worker = await mountWorker(
+      createWorker({
+        execFile: exec.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host, commands: [COMMAND_OPEN] }
+    )
     await flushMicrotasks(16)
 
-    await worker.command(COMMAND_PARK_CLIPBOARD)
-    await flushMicrotasks(16)
     assertCleanWorker(worker, 'D-09 worker before panel')
-    assert.equal(latestStatusBar(host, 'park')?.text, '停放失败')
-    assert.equal(latestStatusBar(host, 'park')?.tone, 'danger')
+    assert.equal(latestStatusBar(host, 'count')?.text, '')
     assert.deepEqual(host.callsOf('storage.set'), [])
     assert.deepEqual(host.callsOf('storage.delete'), [])
     assert.deepEqual(host.data().storage.drafts, { v: 9 })
@@ -1432,10 +1401,10 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await worker.deactivate()
   })
 
-  test('D-10: two panel controllers mounted on the same shared host + status bar parkClipboard -> idempotent merge leaves exactly ONE copy and subsequent panel actions preserve it', async () => {
+  test('D-10: two panel controllers mounted on the same shared host + legacy inbox merge -> idempotent merge leaves exactly ONE copy and subsequent panel actions preserve it', async () => {
     const t0 = Date.now()
     const clock = new ControllableClock(t0)
-    const exec = createControllableExecDouble('双窗口并发合并的剪贴板草稿')
+    const exec = createControllableExecDouble()
     let workerRef: TestWorker | null = null
 
     let suspendPanelAMerge = false
@@ -1458,7 +1427,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
           const snapshotKeys = Object.keys(host.data().storage)
           if (suspendPanelAMerge && snapshotKeys.some(isInboxKey)) {
             d10InboxKeysCalls += 1
-            // Call #1 is worker's refreshStatusBar(); Call #2 is Panel A's merge pass.
+            // Call #1 is worker's refreshStatusBar(); Call #2 is Panel A's merge pass inside withDraftsLock.
             if (d10InboxKeysCalls === 2) {
               suspendPanelAMerge = false
               notifyPanelASuspended()
@@ -1478,30 +1447,19 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       getWorker: () => workerRef
     })
 
-    const workerMod = createWorker({
-      execFile: exec.execFile,
-      getExecPath: () => DEFAULT_EXEC_PATH,
-      getSystemLocale: () => 'zh-CN',
-      getEnv: () => ({}),
-      now: clock.now,
-      setTimeout: clock.setTimeout,
-      clearTimeout: clock.clearTimeout
-    })
-    const worker = await mountWorker(workerMod, {
-      host,
-      commands: [COMMAND_OPEN, COMMAND_PARK_CLIPBOARD, COMMAND_COPY_LATEST]
-    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: exec.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host, commands: [COMMAND_OPEN] }
+    )
     workerRef = worker
 
-    let peerBStorage!: StorageApi
-    const windowBPeer = await mountWorker(
-      {
-        default: (orca) => {
-          peerBStorage = orca.storage
-        }
-      },
-      { host, commands: [] }
-    )
+    const peerB = await mountStoragePeer(host)
 
     await flushMicrotasks(16)
     await panelA.controller.settled()
@@ -1509,13 +1467,14 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
 
     // Part A: True concurrent merge race on one shared host
     suspendPanelAMerge = true
-    const parkCmd = worker.command(COMMAND_PARK_CLIPBOARD)
+    const legacyEntry1 = makeLegacyParkOp('w-d10-1', '双窗口并发合并的收件箱草稿', t0)
+    await peerB.writeLegacyInbox(legacyEntry1)
     await panelASuspended
     await sleep(10)
 
     const pendingKeys = listInboxKeys(host)
     assert.equal(pendingKeys.length, 1)
-    const inboxRaw = await peerBStorage.get(pendingKeys[0])
+    const inboxRaw = await peerB.storage.get(pendingKeys[0])
     assert.ok(inboxRaw)
     const windowBMerged = applyInbox(readStoredDrafts(host), [
       {
@@ -1523,12 +1482,11 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
         op: inboxRaw as unknown as { v: 1; op: 'park'; id: string; text: string; at: number }
       }
     ])
-    await peerBStorage.set('drafts', windowBMerged as unknown as JsonValue)
+    await peerB.storage.set('drafts', windowBMerged as unknown as JsonValue)
 
     const releaseA = releasePanelAMerge as (() => void) | null
     assert.ok(releaseA)
     releaseA()
-    await parkCmd
     await flushMicrotasks(32)
     await panelA.controller.settled()
 
@@ -1538,7 +1496,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     assert.equal(afterConcurrent.items.length, 2, 'idempotent merge MUST leave exactly ONE copy')
     assert.deepEqual(
       afterConcurrent.items.map((i) => i.text),
-      ['双窗口并发合并的剪贴板草稿', '初始共享草稿']
+      ['双窗口并发合并的收件箱草稿', '初始共享草稿']
     )
     assert.equal(countParked(panelA.controller.getState().drafts), 2)
     assert.equal(latestStatusBar(host, 'count')?.text, '2 on deck')
@@ -1549,12 +1507,10 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await panelA.controller.settled()
     assert.deepEqual(
       readStoredDrafts(host).items.map((i) => i.text),
-      ['窗口A后续停放的草稿', '双窗口并发合并的剪贴板草稿', '初始共享草稿']
+      ['窗口A后续停放的草稿', '双窗口并发合并的收件箱草稿', '初始共享草稿']
     )
     assert.equal(countParked(panelA.controller.getState().drafts), 3)
     assert.equal(latestStatusBar(host, 'count')?.text, '3 on deck')
-
-    await windowBPeer.deactivate()
 
     // Part B: Two real PanelController instances mounted concurrently on the same shared host
     const panelB = await mountPanelOnHost({
@@ -1566,23 +1522,21 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await panelB.controller.settled()
     assert.equal(countParked(panelB.controller.getState().drafts), 3)
 
-    clock.bump(100)
-    exec.setClipboard('双实例同时挂载时的状态栏停放')
-    await worker.command(COMMAND_PARK_CLIPBOARD)
+    await peerB.writeLegacyInbox(makeLegacyParkOp('w-d10-2', '双实例同时挂载时的收件箱合并', t0 + 100))
     await flushMicrotasks(32)
     await panelA.controller.settled()
     await panelB.controller.settled()
 
-    assertCleanWorker(worker, 'D-10 worker after dual-mount park')
+    assertCleanWorker(worker, 'D-10 worker after dual-mount merge')
     assert.deepEqual(listInboxKeys(host), [])
     const afterDualMount = readStoredDrafts(host)
     assert.equal(afterDualMount.items.length, 4)
     assert.deepEqual(
       afterDualMount.items.map((i) => i.text),
       [
-        '双实例同时挂载时的状态栏停放',
+        '双实例同时挂载时的收件箱合并',
         '窗口A后续停放的草稿',
-        '双窗口并发合并的剪贴板草稿',
+        '双窗口并发合并的收件箱草稿',
         '初始共享草稿'
       ]
     )
@@ -1595,7 +1549,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await panelB.controller.settled()
     assert.deepEqual(
       readStoredDrafts(host).items.map((i) => i.text),
-      ['双实例同时挂载时的状态栏停放', '窗口A后续停放的草稿', '双窗口并发合并的剪贴板草稿']
+      ['双实例同时挂载时的收件箱合并', '窗口A后续停放的草稿', '双窗口并发合并的收件箱草稿']
     )
     assert.deepEqual(
       readStoredDrafts(host).deleted.map((i) => i.id),
@@ -1604,6 +1558,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     assert.equal(countParked(panelB.controller.getState().drafts), 3)
     assert.equal(latestStatusBar(host, 'count')?.text, '3 on deck')
 
+    await peerB.dispose()
     await panelB.dispose()
     await panelA.dispose()
     await worker.deactivate()
@@ -1682,7 +1637,6 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       await pair.clock.advance(UPLOAD_RATE_LIMIT_WINDOW_MS + 50)
       await flushMicrotasks(800)
       if (!upload10mDone) {
-        // Allow real disk I/O on the final chunk to complete
         await sleep(5)
       }
     }
@@ -1736,7 +1690,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await pair.cleanup()
   })
 
-  test('Y-01 & Y-04: worker ignores legacy v1 zh-CN immediately, then live-updates when panel mounts with hello zh-CN and switches to hello en', async () => {
+  test('Y-01 & Y-04: worker ignores legacy v1 zh-CN immediately, then live-updates count tooltip when panel mounts with hello zh-CN and switches to hello en', async () => {
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: {
@@ -1757,8 +1711,10 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     )
 
     // Before panel ever opens, legacy v1 zh-CN is ignored -> worker renders English, ZERO writes
-    assert.equal(latestStatusBar(host, 'park')?.text, 'Park clipboard')
-    assert.equal(latestStatusBar(host, 'copy')?.text, 'Copy latest')
+    assert.equal(
+      latestStatusBar(host, 'count')?.tooltip,
+      'On Deck · No drafts parked · Opens in workspaces, 1:1 chats'
+    )
     assert.deepEqual(host.callsOf('storage.set'), [])
 
     // 1) Panel mounts with hello locale 'zh-CN' -> writes { v: 2, locale: 'zh-CN' } -> worker updates live to Chinese
@@ -1769,8 +1725,10 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     })
     assert.deepEqual(host.data().storage.uiLocale, { v: 2, locale: 'zh-CN' })
     await flushMicrotasks()
-    assert.equal(latestStatusBar(host, 'park')?.text, '停放剪贴板')
-    assert.equal(latestStatusBar(host, 'copy')?.text, '复制最新')
+    assert.equal(
+      latestStatusBar(host, 'count')?.tooltip,
+      'On Deck · 还没有停放的草稿 · 群聊房间里打不开，到工作区或一对一聊天里点'
+    )
     assert.equal(
       (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
       1
@@ -1797,8 +1755,10 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     })
     assert.deepEqual(host.data().storage.uiLocale, { v: 2, locale: 'en' })
     await flushMicrotasks()
-    assert.equal(latestStatusBar(host, 'park')?.text, 'Park clipboard')
-    assert.equal(latestStatusBar(host, 'copy')?.text, 'Copy latest')
+    assert.equal(
+      latestStatusBar(host, 'count')?.tooltip,
+      'On Deck · No drafts parked · Opens in workspaces, 1:1 chats'
+    )
     assert.equal(
       (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
       2
