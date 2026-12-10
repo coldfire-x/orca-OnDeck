@@ -1,6 +1,14 @@
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodeFsPromises from 'node:fs/promises'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodeOs from 'node:os'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodePath from 'node:path'
 import type { Disposable, JsonValue, PluginBridgeApi, StorageApi } from 'orca/host'
 import {
+  afterEach,
   assert,
+  beforeEach,
   describe,
   hostError,
   mockHost,
@@ -15,18 +23,49 @@ import {
   type PanelController
 } from './panel/controller'
 import {
+  CLIP_READ_SCRIPT,
   COMMAND_COPY_LATEST,
   COMMAND_OPEN,
   COMMAND_PARK_CLIPBOARD,
+  OSASCRIPT_PATH,
   PBCOPY_PATH,
   PBPASTE_PATH,
-  createWorker,
+  createWorker as createRawWorker,
   type ExecFileChild,
   type ExecFileError,
   type ExecFileFn,
-  type ExecFileOptions
+  type ExecFileOptions,
+  type WorkerDeps
 } from './worker'
 import { applyInbox, countParked, isInboxKey, type DraftsData } from './model'
+
+const fs = nodeFsPromises as unknown as {
+  mkdtemp(prefix: string): Promise<string>
+  rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+}
+const os = nodeOs as unknown as { tmpdir(): string }
+const path = nodePath as unknown as { join(...parts: string[]): string; basename(p: string): string }
+
+let currentDualTestImagesDir = ''
+
+beforeEach(async () => {
+  currentDualTestImagesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ondeck-dual-test-'))
+})
+
+afterEach(async () => {
+  const dir = currentDualTestImagesDir
+  currentDualTestImagesDir = ''
+  if (dir) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+function createWorker(overrides?: Partial<WorkerDeps>) {
+  return createRawWorker({
+    imagesDir: overrides?.imagesDir ?? currentDualTestImagesDir,
+    ...overrides
+  })
+}
 
 const MIN = 60_000
 const DEFAULT_EXEC_PATH = '/Applications/Orca.app/Contents/MacOS/Orca'
@@ -210,6 +249,15 @@ function createControllableExecDouble(initialClipboard = ''): ExecDoubleControll
       stdinText: ''
     }
     calls.push(record)
+
+    if (file === OSASCRIPT_PATH) {
+      const scriptArg = args[2] ?? ''
+      const out = scriptArg.endsWith(CLIP_READ_SCRIPT) ? '{"kind":"none"}' : '{"ok":true}'
+      queueMicrotask(() => {
+        callback(null, out, '')
+      })
+      return { stdin: null }
+    }
 
     if (file === PBPASTE_PATH) {
       if (pendingDeferPbpaste) {

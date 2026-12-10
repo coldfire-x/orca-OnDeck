@@ -1,7 +1,15 @@
 // @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
 import { execFile as nodeExecFile } from 'node:child_process'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import { randomBytes as nodeRandomBytes } from 'node:crypto'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodeFsPromises from 'node:fs/promises'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodePath from 'node:path'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import { fileURLToPath as nodeFileURLToPath } from 'node:url'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
-import './protocol'
+import type { ImageCopyErrorReason } from './protocol'
 import { formatClockTime, formatRelativeTime, getMessages } from './i18n'
 import {
   COPY_PREVIEW_CHARS,
@@ -21,7 +29,9 @@ import {
   collectReferencedImageIds,
   countParked,
   decidePark,
+  decideParkImages,
   fitDraftsBudget,
+  formatImageSize,
   formatNumber,
   getCopyText,
   getDraftPreviewLabel,
@@ -34,6 +44,7 @@ import {
   parseUiLocale,
   pickLatest,
   truncatePreview,
+  type DraftItem,
   type DraftsData,
   type InboxCopiedOp,
   type InboxEntry,
@@ -51,11 +62,34 @@ declare const process: {
   readonly env: Record<string, string | undefined>
 }
 
+interface WorkerNodeFs {
+  mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
+  readFile(path: string): Promise<Uint8Array>
+  unlink(path: string): Promise<void>
+}
+
+interface WorkerNodePath {
+  readonly sep: string
+  dirname(p: string): string
+  join(...paths: string[]): string
+  resolve(...paths: string[]): string
+}
+
+const randomBytes = nodeRandomBytes as unknown as (size: number) => Uint8Array
+const fsPromises = nodeFsPromises as unknown as WorkerNodeFs
+const path = nodePath as unknown as WorkerNodePath
+const fileURLToPath = nodeFileURLToPath as unknown as (url: string) => string
+
 export const PBCOPY_PATH = '/usr/bin/pbcopy'
 export const PBPASTE_PATH = '/usr/bin/pbpaste'
+export const OSASCRIPT_PATH = '/usr/bin/osascript'
 export const PBCOPY_TIMEOUT_MS = 3000
 export const PBPASTE_TIMEOUT_MS = 3000
+export const OSASCRIPT_TIMEOUT_MS = 5000
+export const OSASCRIPT_MAX_BUFFER_BYTES = 65536
 export const ORCA_OPEN_TIMEOUT_MS = 5000
+export const CLIP_READ_SCRIPT = 'clip-read.js'
+export const CLIP_WRITE_SCRIPT = 'clip-write.js'
 export const DEFAULT_PLUGIN_KEY = 'local.on-deck'
 
 export const COMMAND_OPEN = 'ondeck.open'
@@ -116,6 +150,7 @@ export interface WorkerDeps {
   clearTimeout: (handle: TimerHandle) => void
   pluginKey?: string
   imagesDir?: string
+  scriptsDir?: string
   imageStoreFsOps?: Partial<ImageStoreFsOps>
 }
 
@@ -132,6 +167,15 @@ type ReadClipboardResult =
   | { status: 'ok'; text: string }
   | { status: 'too_large' }
   | { status: 'error' }
+
+type ClipReadResult =
+  | { status: 'image'; w: number; h: number; bytes: number }
+  | { status: 'none' }
+  | { status: 'error' }
+
+type CopyImageResult =
+  | { ok: true }
+  | { ok: false; reason: ImageCopyErrorReason }
 
 const defaultDeps: WorkerDeps = {
   execFile: nodeExecFile as ExecFileFn,
@@ -158,6 +202,19 @@ export function resolveOrcaCliPath(execPath: string): string | null {
   }
   const appBundle = execPath.slice(0, idx + 4)
   return `${appBundle}/Contents/Resources/bin/orca`
+}
+
+export function resolveDefaultScriptsDir(): string {
+  const currentFile = fileURLToPath(import.meta.url)
+  return path.resolve(path.dirname(currentFile), '..', 'scripts')
+}
+
+function bytesToHexLower(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    out += bytes[i].toString(16).padStart(2, '0')
+  }
+  return out
 }
 
 function resolvePluginKey(orca: OrcaWorkerApi, override?: string): string {
@@ -213,6 +270,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     clearTimeout: overrides?.clearTimeout ?? defaultDeps.clearTimeout,
     pluginKey: overrides?.pluginKey,
     imagesDir: overrides?.imagesDir,
+    scriptsDir: overrides?.scriptsDir,
     imageStoreFsOps: overrides?.imageStoreFsOps
   }
 
@@ -266,6 +324,43 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       clearTimeout: deps.clearTimeout,
       fsOps: deps.imageStoreFsOps
     })
+
+    const imageStoreDirPrefix = imageStore.dir.endsWith(path.sep)
+      ? imageStore.dir
+      : `${imageStore.dir}${path.sep}`
+    const workerFs: WorkerNodeFs = {
+      mkdir: deps.imageStoreFsOps?.mkdir ?? ((p, opts) => fsPromises.mkdir(p, opts)),
+      readFile: deps.imageStoreFsOps?.readFile ?? ((p) => fsPromises.readFile(p)),
+      unlink: deps.imageStoreFsOps?.unlink ?? ((p) => fsPromises.unlink(p))
+    }
+
+    const scriptsDir = path.resolve(deps.scriptsDir ?? resolveDefaultScriptsDir())
+    const clipReadScriptPath = path.join(scriptsDir, CLIP_READ_SCRIPT)
+    const clipWriteScriptPath = path.join(scriptsDir, CLIP_WRITE_SCRIPT)
+
+    function makeStagingPath(): string {
+      const candidate = path.resolve(imageStore.dir, `${bytesToHexLower(randomBytes(16))}.png.tmp`)
+      if (!candidate.startsWith(imageStoreDirPrefix)) {
+        throw new Error('staging_path_outside_images_dir')
+      }
+      return candidate
+    }
+
+    async function safeUnlink(filePath: string): Promise<void> {
+      if (!filePath.startsWith(imageStoreDirPrefix)) return
+      try {
+        await workerFs.unlink(filePath)
+      } catch {
+        // Ignore missing/already-removed staging or image files.
+      }
+    }
+
+    async function cleanupSavedImage(imageId: string): Promise<void> {
+      const found = await imageStore.findImageFile(imageId)
+      if (found) {
+        await safeUnlink(found.filePath)
+      }
+    }
 
     const lastLines: Record<StatusBarItemId, string | undefined> = {
       park: undefined,
@@ -727,6 +822,140 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       })
     }
 
+    function readClipboardImage(stagingPath: string): Promise<ClipReadResult> {
+      return new Promise<ClipReadResult>((resolve) => {
+        let settled = false
+        const finish = (result: ClipReadResult): void => {
+          if (settled) return
+          settled = true
+          resolve(result)
+        }
+
+        try {
+          deps.execFile(
+            OSASCRIPT_PATH,
+            ['-l', 'JavaScript', clipReadScriptPath, stagingPath],
+            {
+              timeout: OSASCRIPT_TIMEOUT_MS,
+              maxBuffer: OSASCRIPT_MAX_BUFFER_BYTES,
+              encoding: 'utf8'
+            },
+            (error, stdout) => {
+              if (error) {
+                orca.log(`clip-read failed: ${formatExecError(error)}`)
+                finish({ status: 'error' })
+                return
+              }
+              const raw = typeof stdout === 'string' ? stdout.trim() : ''
+              let parsed: unknown
+              try {
+                parsed = JSON.parse(raw)
+              } catch {
+                orca.log('clip-read failed: invalid_json')
+                finish({ status: 'error' })
+                return
+              }
+              if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+                orca.log('clip-read failed: invalid_json')
+                finish({ status: 'error' })
+                return
+              }
+              const rec = parsed as Record<string, unknown>
+              if (rec.kind === 'none') {
+                finish({ status: 'none' })
+                return
+              }
+              if (
+                rec.kind === 'image' &&
+                typeof rec.w === 'number' &&
+                Number.isFinite(rec.w) &&
+                rec.w > 0 &&
+                typeof rec.h === 'number' &&
+                Number.isFinite(rec.h) &&
+                rec.h > 0 &&
+                typeof rec.bytes === 'number' &&
+                Number.isFinite(rec.bytes) &&
+                rec.bytes > 0
+              ) {
+                finish({
+                  status: 'image',
+                  w: Math.round(rec.w),
+                  h: Math.round(rec.h),
+                  bytes: Math.trunc(rec.bytes)
+                })
+                return
+              }
+              orca.log('clip-read failed: invalid_json')
+              finish({ status: 'error' })
+            }
+          )
+        } catch (err) {
+          orca.log(`clip-read failed: ${formatExecError(err as ExecFileError)}`)
+          finish({ status: 'error' })
+        }
+      })
+    }
+
+    async function copyImageById(id: unknown): Promise<CopyImageResult> {
+      if (!isValidImageId(id)) {
+        return { ok: false, reason: 'invalid_id' }
+      }
+      const found = await imageStore.findImageFile(id)
+      if (!found) {
+        return { ok: false, reason: 'missing' }
+      }
+
+      return new Promise<CopyImageResult>((resolve) => {
+        let settled = false
+        const finish = (result: CopyImageResult): void => {
+          if (settled) return
+          settled = true
+          resolve(result)
+        }
+
+        try {
+          deps.execFile(
+            OSASCRIPT_PATH,
+            ['-l', 'JavaScript', clipWriteScriptPath, found.filePath],
+            {
+              timeout: OSASCRIPT_TIMEOUT_MS,
+              maxBuffer: OSASCRIPT_MAX_BUFFER_BYTES,
+              encoding: 'utf8'
+            },
+            (error, stdout) => {
+              if (error) {
+                orca.log(`imageCopy failed: ${formatExecError(error)}`)
+                finish({ ok: false, reason: 'copy_failed' })
+                return
+              }
+              const raw = typeof stdout === 'string' ? stdout.trim() : ''
+              if (raw.length > 0) {
+                try {
+                  const parsed = JSON.parse(raw) as unknown
+                  if (
+                    typeof parsed === 'object' &&
+                    parsed !== null &&
+                    'ok' in parsed &&
+                    (parsed as { ok?: unknown }).ok === false
+                  ) {
+                    orca.log('imageCopy failed: script_false')
+                    finish({ ok: false, reason: 'copy_failed' })
+                    return
+                  }
+                } catch {
+                  // Exit 0 without JSON payload still counts as success.
+                }
+              }
+              finish({ ok: true })
+            }
+          )
+        } catch (err) {
+          orca.log(`imageCopy failed: ${formatExecError(err as ExecFileError)}`)
+          finish({ ok: false, reason: 'copy_failed' })
+        }
+      })
+    }
+
     function openPanel(): Promise<boolean> {
       const cliPath = resolveOrcaCliPath(deps.getExecPath())
       if (!cliPath) {
@@ -802,6 +1031,237 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         })
         return
       }
+
+      let stagingPath: string
+      try {
+        await workerFs.mkdir(imageStore.dir, { recursive: true })
+        stagingPath = makeStagingPath()
+      } catch (err) {
+        orca.log(`clip-read prepare failed: code=${extractErrorCode(err, 'prepare_error')}`)
+        if (disposed) return
+        const now = deps.now()
+        const msg = currentMessages()
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.readFailed
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.failed,
+          tone: 'danger',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      const clipImg = await readClipboardImage(stagingPath)
+      if (disposed) {
+        await safeUnlink(stagingPath)
+        return
+      }
+
+      if (clipImg.status === 'error') {
+        await safeUnlink(stagingPath)
+        const now = deps.now()
+        const msg = currentMessages()
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.readFailed
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.failed,
+          tone: 'danger',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      if (clipImg.status === 'image') {
+        let stagingBuf: Uint8Array
+        try {
+          stagingBuf = await workerFs.readFile(stagingPath)
+        } catch (err) {
+          orca.log(`clip-read staging failed: code=${extractErrorCode(err, 'read_error')}`)
+          if (disposed) return
+          const now = deps.now()
+          const msg = currentMessages()
+          lastLines.park = msg.statusBar.lastLine(
+            formatClockTime(now),
+            msg.statusBar.parkLast.readFailed
+          )
+          await showTemporaryResult('park', {
+            icon: 'warning',
+            text: msg.statusBar.parkResultLabels.failed,
+            tone: 'danger',
+            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            durationMs: RESULT_MS_WARN
+          })
+          return
+        } finally {
+          await safeUnlink(stagingPath)
+        }
+
+        if (disposed) return
+        const saved = await imageStore.saveImageBuffer(stagingBuf, {
+          w: clipImg.w,
+          h: clipImg.h
+        })
+        if (disposed) {
+          if (saved.ok) {
+            await cleanupSavedImage(saved.image.id)
+          }
+          return
+        }
+
+        const now = deps.now()
+        const locale = currentLocale()
+        const msg = getMessages(locale)
+
+        if (!saved.ok) {
+          if (saved.reason === 'too_big') {
+            const bytes = saved.bytes ?? stagingBuf.byteLength
+            lastLines.park = msg.statusBar.lastLine(
+              formatClockTime(now),
+              msg.statusBar.parkLast.imageTooBig(formatImageSize(bytes))
+            )
+            await showTemporaryResult('park', {
+              icon: 'warning',
+              text: msg.statusBar.parkResultLabels.imageTooBig,
+              tone: 'warning',
+              tooltip: msg.statusBar.parkTooltip(lastLines.park),
+              durationMs: RESULT_MS_WARN
+            })
+            return
+          }
+
+          if (saved.reason === 'full') {
+            lastLines.park = msg.statusBar.lastLine(
+              formatClockTime(now),
+              msg.statusBar.parkLast.imagesFull
+            )
+            await showTemporaryResult('park', {
+              icon: 'warning',
+              text: msg.statusBar.parkResultLabels.imageTooBig,
+              tone: 'warning',
+              tooltip: msg.statusBar.parkTooltip(lastLines.park),
+              durationMs: RESULT_MS_WARN
+            })
+            return
+          }
+
+          orca.log(`parkClipboard image save failed: reason=${saved.reason}`)
+          lastLines.park = msg.statusBar.lastLine(
+            formatClockTime(now),
+            msg.statusBar.parkLast.saveFailed
+          )
+          await showTemporaryResult('park', {
+            icon: 'warning',
+            text: msg.statusBar.parkResultLabels.failed,
+            tone: 'danger',
+            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            durationMs: RESULT_MS_WARN
+          })
+          return
+        }
+
+        const imgDecision = decideParkImages(readRes.view, [saved.image])
+        if (imgDecision.kind === 'duplicate') {
+          await cleanupSavedImage(saved.image.id)
+          const ago = formatRelativeTime(imgDecision.existing.parkedAt, now, locale)
+          lastLines.park = msg.statusBar.lastLine(
+            formatClockTime(now),
+            msg.statusBar.parkLast.duplicate(ago)
+          )
+          await showTemporaryResult('park', {
+            icon: 'check',
+            text: msg.statusBar.parkResultLabels.duplicate,
+            tone: 'neutral',
+            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            durationMs: RESULT_MS_OK
+          })
+          return
+        }
+
+        const id = generateWorkerDraftId(readRes.view, readRes.entries, now)
+        const inboxKey = makeInboxKey(now, id)
+        const parkOp: InboxParkOp = {
+          v: SCHEMA_VERSION,
+          op: 'park',
+          id,
+          text: '',
+          images: [saved.image],
+          at: now
+        }
+
+        const simulated = applyInbox(readRes.drafts, [
+          ...readRes.entries,
+          { key: inboxKey, op: parkOp }
+        ])
+        const budget = fitDraftsBudget(simulated)
+        if (!budget.ok) {
+          await cleanupSavedImage(saved.image.id)
+          lastLines.park = msg.statusBar.lastLine(
+            formatClockTime(now),
+            msg.statusBar.parkLast.budgetFull
+          )
+          await showTemporaryResult('park', {
+            icon: 'warning',
+            text: msg.statusBar.parkResultLabels.failed,
+            tone: 'danger',
+            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            durationMs: RESULT_MS_WARN
+          })
+          return
+        }
+
+        try {
+          await orca.storage.set(inboxKey, parkOp as unknown as JsonValue)
+        } catch (err) {
+          orca.log(
+            `parkClipboard image storage write failed: code=${extractErrorCode(err, 'write_error')} (bytes=${saved.image.bytes})`
+          )
+          await cleanupSavedImage(saved.image.id)
+          if (disposed) return
+          lastLines.park = msg.statusBar.lastLine(
+            formatClockTime(now),
+            msg.statusBar.parkLast.saveFailed
+          )
+          await showTemporaryResult('park', {
+            icon: 'warning',
+            text: msg.statusBar.parkResultLabels.failed,
+            tone: 'danger',
+            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            durationMs: RESULT_MS_WARN
+          })
+          return
+        }
+
+        if (disposed) return
+        const updatedView = applyInbox(readRes.view, [{ key: inboxKey, op: parkOp }])
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.parkedImage(
+            saved.image.w,
+            saved.image.h,
+            formatImageSize(saved.image.bytes)
+          )
+        )
+        await showTemporaryResult('park', {
+          icon: 'check',
+          text: msg.statusBar.parkResultLabels.parked,
+          tone: 'success',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_OK
+        })
+        await refreshStatusBar({ preloadedView: updatedView, items: ['copy', 'count'] })
+        return
+      }
+
+      // clipImg.status === 'none' -> clean up staging path if present and fall through to pbpaste text flow.
+      await safeUnlink(stagingPath)
 
       const clip = await readClipboard()
       if (disposed) return
@@ -957,6 +1417,54 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       await refreshStatusBar({ preloadedView: updatedView, items: ['copy', 'count'] })
     }
 
+    async function writeCopiedInboxOp(
+      readRes: Extract<ReadWorkerViewResult, { status: 'ok' }>,
+      latest: DraftItem,
+      now: number
+    ): Promise<DraftsData> {
+      const existingKeys = new Set(readRes.entries.map((entry) => entry.key))
+      copiedKeySeq += 1
+      let copiedKey = makeInboxKey(now, `${latest.id}-c${copiedKeySeq}`)
+      while (existingKeys.has(copiedKey)) {
+        copiedKeySeq += 1
+        copiedKey = makeInboxKey(now, `${latest.id}-c${copiedKeySeq}`)
+      }
+
+      const copiedOp: InboxCopiedOp = {
+        v: SCHEMA_VERSION,
+        op: 'copied',
+        id: latest.id,
+        text: latest.text,
+        at: now
+      }
+
+      let updatedView = readRes.view
+      try {
+        await orca.storage.set(copiedKey, copiedOp as unknown as JsonValue)
+        updatedView = applyInbox(readRes.view, [{ key: copiedKey, op: copiedOp }])
+
+        const staleCopiedKeys = readRes.entries
+          .filter(
+            (entry) =>
+              entry.op.op === 'copied' && entry.op.id === latest.id && entry.key !== copiedKey
+          )
+          .map((entry) => entry.key)
+
+        for (const oldKey of staleCopiedKeys) {
+          if (disposed) break
+          try {
+            await orca.storage.delete(oldKey)
+          } catch {
+            // Panel may have already merged and deleted this key.
+          }
+        }
+      } catch (err) {
+        orca.log(`copied_mark_failed: code=${extractErrorCode(err, 'write_error')}`)
+      }
+
+      return updatedView
+    }
+
     async function handleCopyLatest(): Promise<void> {
       if (disposed) return
       const readRes = await readWorkerView()
@@ -1001,19 +1509,41 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
 
       const imageCount = latest.images?.length ?? 0
       if (latest.text.length === 0 && imageCount > 0) {
+        const firstImage = latest.images![0]
+        const imgCopyRes = await copyImageById(firstImage.id)
+        if (disposed) return
+
         const now = deps.now()
         const locale = currentLocale()
         const msg = getMessages(locale)
+
+        if (!imgCopyRes.ok) {
+          lastLines.copy = msg.statusBar.lastLine(
+            formatClockTime(now),
+            msg.statusBar.copyLast.copyImageFailed
+          )
+          await showTemporaryResult('copy', {
+            icon: 'warning',
+            text: msg.statusBar.copyResultLabels.failed,
+            tone: 'danger',
+            tooltip: buildCopyTooltip(readRes.view, now, locale),
+            durationMs: RESULT_MS_WARN
+          })
+          return
+        }
+
+        const updatedView = await writeCopiedInboxOp(readRes, latest, now)
+        if (disposed) return
         lastLines.copy = msg.statusBar.lastLine(
           formatClockTime(now),
-          msg.statusBar.copyLast.copyImageFailed
+          msg.statusBar.copyLast.copiedImage
         )
         await showTemporaryResult('copy', {
-          icon: 'warning',
-          text: msg.statusBar.copyResultLabels.failed,
-          tone: 'danger',
-          tooltip: buildCopyTooltip(readRes.view, now, locale),
-          durationMs: RESULT_MS_WARN
+          icon: 'check',
+          text: msg.statusBar.copyResultLabels.copied,
+          tone: 'success',
+          tooltip: buildCopyTooltip(updatedView, now, locale),
+          durationMs: RESULT_MS_OK
         })
         return
       }
@@ -1040,45 +1570,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         return
       }
 
-      const existingKeys = new Set(readRes.entries.map((entry) => entry.key))
-      copiedKeySeq += 1
-      let copiedKey = makeInboxKey(now, `${latest.id}-c${copiedKeySeq}`)
-      while (existingKeys.has(copiedKey)) {
-        copiedKeySeq += 1
-        copiedKey = makeInboxKey(now, `${latest.id}-c${copiedKeySeq}`)
-      }
-
-      const copiedOp: InboxCopiedOp = {
-        v: SCHEMA_VERSION,
-        op: 'copied',
-        id: latest.id,
-        text: latest.text,
-        at: now
-      }
-
-      let updatedView = readRes.view
-      try {
-        await orca.storage.set(copiedKey, copiedOp as unknown as JsonValue)
-        updatedView = applyInbox(readRes.view, [{ key: copiedKey, op: copiedOp }])
-
-        const staleCopiedKeys = readRes.entries
-          .filter(
-            (entry) =>
-              entry.op.op === 'copied' && entry.op.id === latest.id && entry.key !== copiedKey
-          )
-          .map((entry) => entry.key)
-
-        for (const oldKey of staleCopiedKeys) {
-          if (disposed) break
-          try {
-            await orca.storage.delete(oldKey)
-          } catch {
-            // Panel may have already merged and deleted this key.
-          }
-        }
-      } catch (err) {
-        orca.log(`copied_mark_failed: code=${extractErrorCode(err, 'write_error')}`)
-      }
+      const updatedView = await writeCopiedInboxOp(readRes, latest, now)
 
       if (disposed) return
       lastLines.copy = msg.statusBar.lastLine(
@@ -1198,7 +1690,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         if (!input || !isValidImageId(input.id)) {
           return { ok: false, reason: 'invalid_id' as const }
         }
-        return { ok: false, reason: 'copy_failed' as const }
+        return copyImageById(input.id)
       })
     )
 

@@ -24,16 +24,22 @@ import {
 import manifest from '../orca-plugin.json' with { type: 'json' }
 import * as workerMain from './worker'
 import {
+  CLIP_READ_SCRIPT,
+  CLIP_WRITE_SCRIPT,
   COMMAND_COPY_LATEST,
   COMMAND_OPEN,
   COMMAND_PARK_CLIPBOARD,
   DEFAULT_PLUGIN_KEY,
   ORCA_OPEN_TIMEOUT_MS,
+  OSASCRIPT_MAX_BUFFER_BYTES,
+  OSASCRIPT_PATH,
+  OSASCRIPT_TIMEOUT_MS,
   PBCOPY_PATH,
   PBCOPY_TIMEOUT_MS,
   PBPASTE_PATH,
   PBPASTE_TIMEOUT_MS,
   createWorker as createRawWorker,
+  resolveDefaultScriptsDir,
   resolveOrcaCliPath,
   type ExecFileChild,
   type ExecFileError,
@@ -97,9 +103,11 @@ const os = nodeOs as unknown as { tmpdir(): string }
 const path = nodePath as unknown as { join(...parts: string[]): string; basename(p: string): string }
 
 let currentTestImagesDir = ''
+const allTestImagesDirs: string[] = []
 
 beforeEach(async () => {
   currentTestImagesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ondeck-worker-test-'))
+  allTestImagesDirs.push(currentTestImagesDir)
 })
 
 afterEach(async () => {
@@ -159,8 +167,8 @@ interface StatusBarUpdateParams {
 }
 
 type ExecBehavior =
-  | { kind: 'ok'; stdout?: string; delayMs?: number }
-  | { kind: 'error'; error: ExecFileError; stdout?: string }
+  | { kind: 'ok'; stdout?: string; delayMs?: number; onExec?: (args: readonly string[]) => Promise<void> | void }
+  | { kind: 'error'; error: ExecFileError; stdout?: string; onExec?: (args: readonly string[]) => Promise<void> | void }
   | { kind: 'stdin-error'; error: ExecFileError }
   | { kind: 'deferred'; resolveWith?: { stdout?: string; error?: ExecFileError | null } }
 
@@ -173,6 +181,7 @@ const DESKTOP_CLI_PATH = '/Users/xuepengfei/Desktop/Orca.app/Contents/Resources/
 const ALLOWED_BINARIES = new Set<string>([
   PBCOPY_PATH,
   PBPASTE_PATH,
+  OSASCRIPT_PATH,
   EXPECTED_CLI_PATH,
   DESKTOP_CLI_PATH
 ])
@@ -264,7 +273,10 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
   return out
 }
 
-function createExecDouble(behaviors: ExecBehavior[] = [{ kind: 'ok' }]): {
+function createExecDouble(
+  behaviors: ExecBehavior[] = [{ kind: 'ok' }],
+  options?: { handleOsascriptInQueue?: boolean }
+): {
   execFile: ExecFileFn
   calls: RecordedCall[]
   releaseDeferred: (index?: number, override?: { stdout?: string; error?: ExecFileError | null }) => void
@@ -277,22 +289,34 @@ function createExecDouble(behaviors: ExecBehavior[] = [{ kind: 'ok' }]): {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder('utf-8', { fatal: true })
 
-  const execFile: ExecFileFn = (file, args, options, callback): ExecFileChild => {
-    const behavior = behaviors[Math.min(index, behaviors.length - 1)] ?? { kind: 'ok' }
-    index += 1
-
+  const execFile: ExecFileFn = (file, args, execOptions, callback): ExecFileChild => {
     const chunks: Uint8Array[] = []
     const errorListeners: Array<(err: ExecFileError) => void> = []
 
     const record: RecordedCall = {
       file,
       args: [...args],
-      options: { ...options, env: options.env ? { ...options.env } : undefined },
+      options: { ...execOptions, env: execOptions.env ? { ...execOptions.env } : undefined },
       stdinBytes: new Uint8Array(0),
       stdinText: ''
     }
     calls.push(record)
     allRecordedCalls.push(record)
+
+    // By default, clip-read.js returns {"kind":"none"} so text parkClipboard tests fall through to pbpaste cleanly.
+    if (
+      !options?.handleOsascriptInQueue &&
+      file === OSASCRIPT_PATH &&
+      (args[2] ?? '').endsWith(CLIP_READ_SCRIPT)
+    ) {
+      queueMicrotask(() => {
+        callback(null, '{"kind":"none"}', '')
+      })
+      return { stdin: null }
+    }
+
+    const behavior = behaviors[Math.min(index, behaviors.length - 1)] ?? { kind: 'ok' }
+    index += 1
 
     const finalizeStdin = (): void => {
       record.stdinBytes = concatBytes(chunks)
@@ -309,14 +333,23 @@ function createExecDouble(behaviors: ExecBehavior[] = [{ kind: 'ok' }]): {
         return
       }
       queueMicrotask(() => {
-        if (behavior.kind === 'ok') {
-          callback(null, behavior.stdout ?? '', '')
-        } else if (behavior.kind === 'error') {
-          callback(behavior.error, behavior.stdout ?? '', '')
-        } else if (behavior.kind === 'stdin-error') {
-          for (const listener of errorListeners) {
-            listener(behavior.error)
+        const finish = (): void => {
+          if (behavior.kind === 'ok') {
+            callback(null, behavior.stdout ?? '', '')
+          } else if (behavior.kind === 'error') {
+            callback(behavior.error, behavior.stdout ?? '', '')
+          } else if (behavior.kind === 'stdin-error') {
+            for (const listener of errorListeners) {
+              listener(behavior.error)
+            }
           }
+        }
+        if ((behavior.kind === 'ok' || behavior.kind === 'error') && behavior.onExec) {
+          Promise.resolve(behavior.onExec(record.args)).then(finish, (err) => {
+            callback(err as ExecFileError, '', '')
+          })
+        } else {
+          finish()
         }
       })
     }
@@ -1379,8 +1412,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
     await worker.command(COMMAND_PARK_CLIPBOARD)
 
-    assert.equal(double.calls.length, 1)
-    const call = double.calls[0]
+    assert.equal(double.calls.length, 2)
+    assert.equal(double.calls[0].file, OSASCRIPT_PATH)
+    assert.equal(double.calls[0].args[0], '-l')
+    assert.equal(double.calls[0].args[1], 'JavaScript')
+    assert.equal(double.calls[0].args[2].endsWith(`/scripts/${CLIP_READ_SCRIPT}`), true)
+    assert.equal(double.calls[0].args[3].startsWith(`${currentTestImagesDir}/`), true)
+
+    const call = double.calls[1]
     assert.equal(call.file, PBPASTE_PATH)
     assert.deepEqual(call.args, ['-Prefer', 'txt'])
     assert.equal(call.options.timeout, PBPASTE_TIMEOUT_MS)
@@ -1772,14 +1811,23 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
     const p1 = worker3.command(COMMAND_PARK_CLIPBOARD)
     const p2 = worker3.command(COMMAND_PARK_CLIPBOARD)
-    await flushMicrotasks()
+    for (let i = 0; i < 40; i += 1) {
+      if (double3.calls.some((c) => c.file === PBPASTE_PATH)) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 2))
+    }
 
     // Only 1st pbpaste has been invoked so far (2nd is queued behind 1st!)
-    assert.equal(double3.calls.length, 1)
+    assert.equal(
+      double3.calls.filter((c) => c.file === PBPASTE_PATH).length,
+      1
+    )
     double3.releaseDeferred(0)
     await Promise.all([p1, p2])
 
-    assert.equal(double3.calls.length, 2)
+    assert.equal(
+      double3.calls.filter((c) => c.file === PBPASTE_PATH).length,
+      2
+    )
     const entries3 = getInboxEntriesFromStorage(host3)
     assert.equal(entries3.length, 1)
     assert.equal(entries3[0].op.op, 'park')
@@ -3213,15 +3261,16 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         '上次 15:30：已复制「检查部署日志」。这条还有 2 张图片，到面板里复制'
       )
 
-      // W2 imageCopy stub validates id & returns copy_failed for valid id
+      // W3 imageCopy validates id & returns missing for valid non-existent id without invoking osascript
       assert.deepEqual(await worker.request('imageCopy', { id: '../x' }), {
         ok: false,
         reason: 'invalid_id'
       })
       assert.deepEqual(await worker.request('imageCopy', { id: img1.id }), {
         ok: false,
-        reason: 'copy_failed'
+        reason: 'missing'
       })
+      assert.equal(double.calls.length, 1)
 
       allWorkerAudits.push({
         name: 'W3-09-10:zh-text-and-images',
@@ -3635,6 +3684,1114 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       })
       await worker.deactivate()
     }
+
+    // 4) Image park budget-full: drafts items already fill ~240KB -> image file cleaned up, ZERO inbox writes, danger 停放失败 + budgetFull
+    {
+      const clock = new FakeClock(baseNow)
+      const fullItems = Array.from({ length: 16 }, (_, i) => makeBigItem(i))
+      const imgBuf = makeTestPng(8192, 640, 480, 0x41)
+      const double = createExecDouble(
+        [
+          {
+            kind: 'ok',
+            stdout: JSON.stringify({ kind: 'image', w: 640, h: 480, bytes: imgBuf.byteLength }),
+            onExec: async (args) => {
+              await fs.writeFile(args[3], imgBuf)
+            }
+          }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: ZH_UI_LOCALE,
+          drafts: toJsonDrafts({ v: 1, items: fullItems, deleted: [] })
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(host.callsOf('storage.set').length, 0)
+      assert.equal(getInboxEntriesFromStorage(host).length, 0)
+      // Newly saved image file AND staging file must BOTH be cleaned up!
+      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.icon, 'warning')
+      assert.equal(parkItem.text, '停放失败')
+      assert.equal(parkItem.tone, 'danger')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        '上次 15:40：On Deck 存不下更多草稿了；删掉几条长草稿再停放'
+      )
+
+      allWorkerAudits.push({
+        name: 'W3-15:image-budget-full',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+  })
+
+  test('W3-01: parkClipboard osascript clip-read handles screenshot image, text priority, Finder image, Finder PDF filename, and empty clipboard', async () => {
+    const baseNow = new Date(2026, 11, 10, 16, 0, 0).getTime()
+
+    // 1) Screenshot image: clip-read writes PNG to stagingPath -> saves permanent image BEFORE inbox write, green 已停放, no pbpaste call
+    {
+      const clock = new FakeClock(baseNow)
+      const pngBytes = makeTestPng(819_200, 1280, 720, 0x3c)
+      const expectedSha = computeSha256(pngBytes)
+      let fileExistedBeforeInboxSet = false
+      const backing = new Map<string, JsonValue>([['uiLocale', ZH_UI_LOCALE]])
+
+      const double = createExecDouble(
+        [
+          {
+            kind: 'ok',
+            stdout: JSON.stringify({
+              kind: 'image',
+              w: 1280,
+              h: 720,
+              bytes: pngBytes.byteLength
+            }),
+            onExec: async (args) => {
+              await fs.writeFile(args[3], pngBytes)
+            }
+          }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        results: {
+          'storage.keys': () => ({ keys: [...backing.keys()] }),
+          'storage.get': (params: unknown) => {
+            const key = (params as { key: string }).key
+            return { value: backing.has(key) ? backing.get(key)! : null }
+          },
+          'storage.set': async (params: unknown) => {
+            const { key, value } = params as { key: string; value: JsonValue }
+            const parsed = parseInboxOp(value)
+            if (parsed && parsed.op === 'park' && parsed.images && parsed.images.length === 1) {
+              const entries = await fs.readdir(currentTestImagesDir)
+              fileExistedBeforeInboxSet = entries.includes(`${parsed.images[0].id}.png`)
+            }
+            backing.set(key, value)
+            return { ok: true }
+          }
+        }
+      })
+
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+
+      // Only osascript was called — pbpaste was NOT called!
+      assert.equal(double.calls.length, 1)
+      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
+      assert.equal(fileExistedBeforeInboxSet, true, 'image file MUST be persisted before inbox write')
+
+      const inboxKeys = [...backing.keys()].filter(isInboxKey)
+      assert.equal(inboxKeys.length, 1)
+      const parsedOp = parseInboxOp(backing.get(inboxKeys[0]))
+      assert.ok(parsedOp && parsedOp.op === 'park')
+      assert.equal(parsedOp.text, '')
+      assert.equal(parsedOp.images?.length, 1)
+      const imgMeta = parsedOp.images![0]
+      assert.equal(isValidDraftImage(imgMeta), true)
+      assert.equal(imgMeta.mime, 'image/png')
+      assert.equal(imgMeta.w, 1280)
+      assert.equal(imgMeta.h, 720)
+      assert.equal(imgMeta.bytes, pngBytes.byteLength)
+      assert.equal(imgMeta.sha256, expectedSha)
+
+      // Staging .tmp file must be gone, only permanent <id>.png remains
+      assert.deepEqual(await fs.readdir(currentTestImagesDir), [`${imgMeta.id}.png`])
+
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.icon, 'check')
+      assert.equal(parkItem.text, '已停放')
+      assert.equal(parkItem.tone, 'success')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        '上次 16:00：已停放一张图片（1280×720 · 800 KB）。点回输入框继续打字'
+      )
+
+      const countItem = getLatestStatusBarById(host, 'count')
+      assert.equal(countItem.text, '1 on deck')
+      assert.equal(countItem.tooltip?.includes('最新：［图片］'), true)
+
+      // Timer restores after 3s (RESULT_MS_OK)
+      await clock.advance(RESULT_MS_OK)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
+
+      allWorkerAudits.push({
+        name: 'W3-01:screenshot',
+        host,
+        externalSetKeys: [],
+        allowWorkerParkWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 2) Text priority: clip-read returns none -> falls through to pbpaste text
+    {
+      const clock = new FakeClock(baseNow)
+      const double = createExecDouble(
+        [
+          { kind: 'ok', stdout: '{"kind":"none"}' },
+          { kind: 'ok', stdout: '纯文本优先停放' }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(double.calls.length, 2)
+      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
+      assert.equal(double.calls[1].file, PBPASTE_PATH)
+      const entries = getInboxEntriesFromStorage(host)
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].op.op, 'park')
+      assert.equal(entries[0].op.text, '纯文本优先停放')
+      assert.equal('images' in entries[0].op, false)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
+
+      allWorkerAudits.push({
+        name: 'W3-01:text-priority',
+        host,
+        externalSetKeys: [],
+        allowWorkerParkWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 3) Finder image file (clip-read converts and returns image) -> parks as image
+    {
+      const clock = new FakeClock(baseNow)
+      const finderPng = makeTestPng(2 * 1024 * 1024, 1920, 1080, 0x55)
+      const double = createExecDouble(
+        [
+          {
+            kind: 'ok',
+            stdout: JSON.stringify({
+              kind: 'image',
+              w: 1920,
+              h: 1080,
+              bytes: finderPng.byteLength
+            }),
+            onExec: async (args) => {
+              await fs.writeFile(args[3], finderPng)
+            }
+          }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: { v: 1, locale: 'en' } }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(double.calls.length, 1)
+      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
+      const entries = getInboxEntriesFromStorage(host)
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].op.op, 'park')
+      assert.equal(entries[0].op.text, '')
+      assert.equal(entries[0].op.images?.length, 1)
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.text, 'Parked')
+      assert.equal(parkItem.tone, 'success')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        'Last 16:00: Parked an image (1920×1080 · 2.0 MB). Click back into your input box to keep typing'
+      )
+
+      allWorkerAudits.push({
+        name: 'W3-01:finder-image-en',
+        host,
+        externalSetKeys: [],
+        allowWorkerParkWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 4) Finder .pdf file: clip-read returns none -> pbpaste returns filename -> parks filename
+    {
+      const clock = new FakeClock(baseNow)
+      const double = createExecDouble(
+        [
+          { kind: 'ok', stdout: '{"kind":"none"}' },
+          { kind: 'ok', stdout: 'architecture-spec.pdf' }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      const entries = getInboxEntriesFromStorage(host)
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].op.text, 'architecture-spec.pdf')
+      assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
+
+      allWorkerAudits.push({
+        name: 'W3-01:finder-pdf',
+        host,
+        externalSetKeys: [],
+        allowWorkerParkWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 5) Empty clipboard: clip-read returns none & pbpaste returns '' -> yellow 没有文字
+    {
+      const clock = new FakeClock(baseNow)
+      const double = createExecDouble(
+        [
+          { kind: 'ok', stdout: '{"kind":"none"}' },
+          { kind: 'ok', stdout: '' }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(getInboxEntriesFromStorage(host).length, 0)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '没有文字')
+      assert.equal(getLatestStatusBarById(host, 'park').tone, 'warning')
+
+      allWorkerAudits.push({
+        name: 'W3-01:empty',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+  })
+
+  test('W3-02: parkClipboard rejects >10 MB image and 300 MB full folder with warning "图片太大" (6s), no inbox key, and no leftover files; bad_image & storage.set fail clean up and show danger "停放失败"', async () => {
+    const baseNow = new Date(2026, 11, 10, 16, 2, 0).getTime()
+
+    // 1) >10 MB clipboard image (12.1 MB)
+    {
+      const clock = new FakeClock(baseNow)
+      const bigBytes = Math.round(12.1 * 1024 * 1024)
+      const bigPng = makeTestPng(bigBytes, 3840, 2160, 0x11)
+      const double = createExecDouble(
+        [
+          {
+            kind: 'ok',
+            stdout: JSON.stringify({ kind: 'image', w: 3840, h: 2160, bytes: bigBytes }),
+            onExec: async (args) => {
+              await fs.writeFile(args[3], bigPng)
+            }
+          }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(getInboxEntriesFromStorage(host).length, 0)
+      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
+
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.icon, 'warning')
+      assert.equal(parkItem.text, '图片太大')
+      assert.equal(parkItem.tone, 'warning')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        '上次 16:02：剪贴板里的图片 12.1 MB，每张最多 10 MB；没有停放'
+      )
+
+      await clock.advance(RESULT_MS_WARN - 100)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '图片太大')
+      await clock.advance(100)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
+
+      allWorkerAudits.push({
+        name: 'W3-02:too-big',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 2) Folder already at 299 MB -> 2 MB clipboard image hits 300 MB full limit
+    {
+      const clock = new FakeClock(baseNow)
+      const existingId = '11111111111111111111111111111111'
+      const fillerPath = path.join(currentTestImagesDir, `${existingId}.png`)
+      await fs.writeFile(fillerPath, makeTestPng(64))
+      await fs.truncate(fillerPath, MAX_IMAGES_TOTAL_BYTES - 1024 * 1024)
+
+      const twoMbPng = makeTestPng(2 * 1024 * 1024, 1024, 768, 0x22)
+      const double = createExecDouble(
+        [
+          {
+            kind: 'ok',
+            stdout: JSON.stringify({
+              kind: 'image',
+              w: 1024,
+              h: 768,
+              bytes: twoMbPng.byteLength
+            }),
+            onExec: async (args) => {
+              await fs.writeFile(args[3], twoMbPng)
+            }
+          }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: ZH_UI_LOCALE,
+          drafts: toJsonDrafts({
+            v: 1,
+            items: [
+              {
+                id: 'd-keep',
+                text: 'keep',
+                parkedAt: baseNow - 60_000,
+                updatedAt: baseNow - 60_000,
+                images: [makeFakeDraftImage(existingId)]
+              }
+            ],
+            deleted: []
+          })
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(getInboxEntriesFromStorage(host).length, 0)
+      assert.deepEqual(await fs.readdir(currentTestImagesDir), [`${existingId}.png`])
+
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.icon, 'warning')
+      assert.equal(parkItem.text, '图片太大')
+      assert.equal(parkItem.tone, 'warning')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        '上次 16:02：On Deck 的图片已经占满 300 MB；没有停放'
+      )
+
+      await fs.unlink(fillerPath)
+      allWorkerAudits.push({
+        name: 'W3-02:full-300mb',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 3) Invalid magic bytes (PDF disguised in staging) -> danger 停放失败, staging cleaned up
+    {
+      const clock = new FakeClock(baseNow)
+      const pdfBytes = Buf.from('%PDF-1.7 not an image', 'utf8')
+      const double = createExecDouble(
+        [
+          {
+            kind: 'ok',
+            stdout: JSON.stringify({ kind: 'image', w: 100, h: 100, bytes: pdfBytes.byteLength }),
+            onExec: async (args) => {
+              await fs.writeFile(args[3], pdfBytes)
+            }
+          }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(getInboxEntriesFromStorage(host).length, 0)
+      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.text, '停放失败')
+      assert.equal(parkItem.tone, 'danger')
+
+      allWorkerAudits.push({
+        name: 'W3-02:bad-image',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 4) storage.set fails after image saved -> newly saved image file cleaned up, danger 停放失败
+    {
+      const clock = new FakeClock(baseNow)
+      const pngBytes = makeTestPng(4096, 320, 240, 0x77)
+      const double = createExecDouble(
+        [
+          {
+            kind: 'ok',
+            stdout: JSON.stringify({ kind: 'image', w: 320, h: 240, bytes: pngBytes.byteLength }),
+            onExec: async (args) => {
+              await fs.writeFile(args[3], pngBytes)
+            }
+          }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE },
+        results: {
+          'storage.set': () => {
+            throw hostError('unavailable', 'disk full')
+          }
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
+      assert.equal(getLatestStatusBarById(host, 'park').text, '停放失败')
+      assert.equal(getLatestStatusBarById(host, 'park').tone, 'danger')
+
+      allWorkerAudits.push({
+        name: 'W3-02:storage-set-fail',
+        host,
+        externalSetKeys: [],
+        allowWorkerParkWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+  })
+
+  test('W3-03: osascript clip-read enforces exact args/timeout/maxBuffer/no-shell; timeout, non-zero, maxBuffer (>64KB), and invalid JSON abort with danger "停放失败", zero writes, zero path leaks, and staging cleanup', async () => {
+    const baseNow = new Date(2026, 11, 10, 16, 5, 0).getTime()
+    const expectedScriptsDir = resolveDefaultScriptsDir()
+    const expectedReadScript = path.join(expectedScriptsDir, CLIP_READ_SCRIPT)
+
+    const failureCases: Array<{
+      label: string
+      behavior: ExecBehavior
+      expectedLogPattern: RegExp
+    }> = [
+      {
+        label: 'timeout',
+        behavior: {
+          kind: 'error',
+          error: {
+            killed: true,
+            signal: 'SIGTERM',
+            code: null,
+            message: `Command timed out: /usr/bin/osascript ${expectedReadScript} ${currentTestImagesDir}/secret.png.tmp`
+          },
+          onExec: async (args) => {
+            // Simulate partial staging file left before timeout
+            await fs.writeFile(args[3], Buf.from([1, 2, 3]))
+          }
+        },
+        expectedLogPattern: /timeout/
+      },
+      {
+        label: 'non-zero',
+        behavior: {
+          kind: 'error',
+          error: {
+            code: 1,
+            message: `execution error at ${currentTestImagesDir}/secret.png.tmp`
+          }
+        },
+        expectedLogPattern: /code=1/
+      },
+      {
+        label: 'maxBuffer',
+        behavior: {
+          kind: 'error',
+          error: {
+            code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+            message: `stdout maxBuffer length exceeded for ${expectedReadScript}`
+          }
+        },
+        expectedLogPattern: /ERR_CHILD_PROCESS_STDIO_MAXBUFFER/
+      },
+      {
+        label: 'invalid-json',
+        behavior: {
+          kind: 'ok',
+          stdout: 'NOT_JSON_OUTPUT_SECRET_999'
+        },
+        expectedLogPattern: /invalid_json/
+      }
+    ]
+
+    allSensitiveStrings.push('NOT_JSON_OUTPUT_SECRET_999')
+
+    for (const tc of failureCases) {
+      const clock = new FakeClock(baseNow)
+      const double = createExecDouble([tc.behavior], { handleOsascriptInQueue: true })
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+
+      // Exactly 1 call (osascript clip-read); NEVER fell through to pbpaste!
+      assert.equal(double.calls.length, 1, `case=${tc.label}`)
+      const call = double.calls[0]
+      assert.equal(call.file, OSASCRIPT_PATH)
+      assert.equal(call.args.length, 4)
+      assert.equal(call.args[0], '-l')
+      assert.equal(call.args[1], 'JavaScript')
+      assert.equal(call.args[2], expectedReadScript)
+      assert.equal(call.args[3].startsWith(`${currentTestImagesDir}/`), true)
+      assert.match(path.basename(call.args[3]), /^[0-9a-f]{32}\.png\.tmp$/)
+      assert.equal(call.options.timeout, OSASCRIPT_TIMEOUT_MS)
+      assert.equal(call.options.maxBuffer, OSASCRIPT_MAX_BUFFER_BYTES)
+      assert.equal('shell' in (call.options as Record<string, unknown>), false)
+
+      // Zero storage writes, staging file cleaned up
+      assert.deepEqual(host.data().storage, { uiLocale: ZH_UI_LOCALE })
+      assert.deepEqual(await fs.readdir(currentTestImagesDir), [])
+
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.icon, 'warning')
+      assert.equal(parkItem.text, '停放失败')
+      assert.equal(parkItem.tone, 'danger')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        '上次 16:05：没读到剪贴板。剪贴板里的文字还在，可以再点一次'
+      )
+
+      // Log contains error code ONLY — zero file paths or stdout!
+      assert.equal(worker.logs.length, 1)
+      assert.match(worker.logs[0], tc.expectedLogPattern)
+      assert.equal(worker.logs[0].includes(currentTestImagesDir), false)
+      assert.equal(worker.logs[0].includes(expectedReadScript), false)
+      assert.equal(worker.logs[0].includes('NOT_JSON_OUTPUT_SECRET_999'), false)
+
+      allWorkerAudits.push({
+        name: `W3-03:${tc.label}`,
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+  })
+
+  test('W3-04 & W3-05: imageCopy runs clip-write.js for existing valid ID, rejects invalid/missing IDs before fs/osascript, and returns copy_failed with code-only log on osascript failure', async () => {
+    const expectedWriteScript = path.join(resolveDefaultScriptsDir(), CLIP_WRITE_SCRIPT)
+    const pngBytes = makeTestPng(4096, 640, 480, 0x61)
+
+    let statCallsForInvalid = 0
+    const double = createExecDouble(
+      [
+        { kind: 'ok', stdout: '{"ok":true}' },
+        {
+          kind: 'error',
+          error: {
+            code: 1,
+            message: `clip-write failed for ${currentTestImagesDir}/should-not-leak.png`
+          }
+        },
+        {
+          kind: 'error',
+          error: {
+            killed: true,
+            signal: 'SIGTERM',
+            code: null,
+            message: `timeout on ${expectedWriteScript}`
+          }
+        },
+        { kind: 'error', error: { code: 'ENOENT' } }
+      ],
+      { handleOsascriptInQueue: true }
+    )
+
+    const host = mockHost({ capabilities: ['storage:own'] })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        imageStoreFsOps: {
+          stat: async (p) => {
+            if (p.includes('..') || p.includes('ABCDEF')) {
+              statCallsForInvalid += 1
+            }
+            const st = await nodeFsPromises.stat(p)
+            return st
+          }
+        }
+      }),
+      { host }
+    )
+
+    // 1) Upload a real image via imageWrite so it lives in temp imagesDir
+    const upRes = await worker.request('imageWrite', {
+      uploadId: 'w3-04-up',
+      seq: 0,
+      dataB64: pngBytes.toString('base64'),
+      last: true,
+      w: 640,
+      h: 480
+    })
+    assert.equal(upRes.ok, true)
+    if (!upRes.ok || !upRes.image) assert.fail('expected upload ok')
+    const validId = upRes.image.id
+    const expectedFilePath = path.join(currentTestImagesDir, `${validId}.png`)
+
+    // 2) W3-04 invalid IDs: rejected BEFORE fs or osascript!
+    for (const badId of [
+      '../x',
+      '0123456789ABCDEF0123456789abcdef',
+      '0123456789abcdef0123456789abcde',
+      '0123456789abcdef0123456789abcdef0',
+      '',
+      null as unknown as string
+    ]) {
+      const res = await worker.request('imageCopy', { id: badId })
+      assert.deepEqual(res, { ok: false, reason: 'invalid_id' }, `badId=${String(badId)}`)
+    }
+    assert.equal(statCallsForInvalid, 0)
+    assert.equal(double.calls.length, 0)
+
+    // 3) W3-04 non-existent valid ID -> missing, ZERO osascript calls!
+    const missingRes = await worker.request('imageCopy', {
+      id: '00000000000000000000000000000000'
+    })
+    assert.deepEqual(missingRes, { ok: false, reason: 'missing' })
+    assert.equal(double.calls.length, 0)
+
+    // 4) W3-04 valid existing ID -> calls osascript clip-write.js with exact filePath -> { ok: true }
+    const okRes = await worker.request('imageCopy', { id: validId })
+    assert.deepEqual(okRes, { ok: true })
+    assert.equal(double.calls.length, 1)
+    assert.equal(double.calls[0].file, OSASCRIPT_PATH)
+    assert.deepEqual(double.calls[0].args, ['-l', 'JavaScript', expectedWriteScript, expectedFilePath])
+    assert.equal(double.calls[0].options.timeout, OSASCRIPT_TIMEOUT_MS)
+    assert.equal(double.calls[0].options.maxBuffer, OSASCRIPT_MAX_BUFFER_BYTES)
+    assert.equal('shell' in (double.calls[0].options as Record<string, unknown>), false)
+
+    // 5) W3-05 osascript failures: non-zero, timeout, ENOENT -> { ok: false, reason: 'copy_failed' }, code-only logs!
+    assert.deepEqual(await worker.request('imageCopy', { id: validId }), {
+      ok: false,
+      reason: 'copy_failed'
+    })
+    assert.deepEqual(await worker.request('imageCopy', { id: validId }), {
+      ok: false,
+      reason: 'copy_failed'
+    })
+    assert.deepEqual(await worker.request('imageCopy', { id: validId }), {
+      ok: false,
+      reason: 'copy_failed'
+    })
+    assert.equal(double.calls.length, 4)
+
+    const joinedLogs = worker.logs.join('\n')
+    assert.match(joinedLogs, /code=1/)
+    assert.match(joinedLogs, /timeout/)
+    assert.match(joinedLogs, /code=ENOENT/)
+    assert.equal(joinedLogs.includes(currentTestImagesDir), false)
+    assert.equal(joinedLogs.includes(expectedFilePath), false)
+    assert.equal(joinedLogs.includes(expectedWriteScript), false)
+    assert.equal(joinedLogs.includes(validId), false)
+
+    // 6) W3-05 file deleted on disk -> { ok: false, reason: 'missing' }, no osascript call
+    await fs.unlink(expectedFilePath)
+    assert.deepEqual(await worker.request('imageCopy', { id: validId }), {
+      ok: false,
+      reason: 'missing'
+    })
+    assert.equal(double.calls.length, 4)
+
+    allWorkerAudits.push({
+      name: 'W3-04-05',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+  })
+
+  test('W3-06: copyLatest copies text (with remaining image count) for text+images, copies first image via clip-write.js for image-only (with copied op + stale cleanup), and shows danger copyImageFailed without writing on failure', async () => {
+    const baseNow = new Date(2026, 11, 10, 16, 10, 0).getTime()
+    const img1Id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    const img2Id = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const img1 = makeFakeDraftImage(img1Id)
+    const img2 = makeFakeDraftImage(img2Id)
+
+    // Write img1.png and img2.png in temp imagesDir
+    const img1Path = path.join(currentTestImagesDir, `${img1Id}.png`)
+    const img2Path = path.join(currentTestImagesDir, `${img2Id}.png`)
+    await fs.writeFile(img1Path, makeTestPng(2048))
+    await fs.writeFile(img2Path, makeTestPng(2048))
+
+    // 1) Image-only draft (2 images): copies img1 via clip-write.js, writes copied op (text: ''), deletes stale copied op on repeat click
+    {
+      const clock = new FakeClock(baseNow)
+      const double = createExecDouble(
+        [
+          { kind: 'ok', stdout: '{"ok":true}' },
+          { kind: 'ok', stdout: '{"ok":true}' }
+        ],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: ZH_UI_LOCALE,
+          drafts: toJsonDrafts({
+            v: 1,
+            items: [
+              {
+                id: 'd-two-imgs',
+                text: '',
+                parkedAt: baseNow - 30_000,
+                updatedAt: baseNow - 30_000,
+                images: [img1, img2]
+              }
+            ],
+            deleted: []
+          })
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      // First click
+      await worker.command(COMMAND_COPY_LATEST)
+      assert.equal(double.calls.length, 1)
+      assert.equal(double.calls[0].file, OSASCRIPT_PATH)
+      assert.equal(double.calls[0].args[2].endsWith(`/scripts/${CLIP_WRITE_SCRIPT}`), true)
+      assert.equal(double.calls[0].args[3], img1Path)
+      assert.equal(
+        double.calls.some((c) => c.file === PBCOPY_PATH),
+        false
+      )
+
+      const firstInbox = getInboxEntriesFromStorage(host)
+      assert.equal(firstInbox.length, 1)
+      assert.deepEqual(firstInbox[0].op, {
+        v: 1,
+        op: 'copied',
+        id: 'd-two-imgs',
+        text: '',
+        at: baseNow
+      })
+
+      const copyItem = getLatestStatusBarById(host, 'copy')
+      assert.equal(copyItem.icon, 'check')
+      assert.equal(copyItem.text, '已复制')
+      assert.equal(copyItem.tone, 'success')
+      assert.equal(
+        copyItem.tooltip?.split('\n').at(-1),
+        '上次 16:10：已复制一张图片。先点回输入框，再按 ⌘V'
+      )
+
+      // Repeat click 5s later -> deletes first copied key, leaves only 1 copied key for d-two-imgs
+      await clock.advance(5_000)
+      await worker.command(COMMAND_COPY_LATEST)
+      assert.equal(double.calls.length, 2)
+      assert.equal(double.calls[1].args[3], img1Path)
+      const secondInbox = getInboxEntriesFromStorage(host)
+      assert.equal(secondInbox.length, 1)
+      assert.equal(secondInbox[0].op.op, 'copied')
+      assert.equal(secondInbox[0].op.at, baseNow + 5_000)
+
+      allWorkerAudits.push({
+        name: 'W3-06:image-only-ok',
+        host,
+        externalSetKeys: [],
+        allowWorkerCopyWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 2) Image-only draft where clip-write.js fails -> danger 复制失败 + copyImageFailed, NO copied op written
+    {
+      const clock = new FakeClock(baseNow)
+      const double = createExecDouble(
+        [{ kind: 'error', error: { code: 1 } }],
+        { handleOsascriptInQueue: true }
+      )
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: ZH_UI_LOCALE,
+          drafts: toJsonDrafts({
+            v: 1,
+            items: [
+              {
+                id: 'd-img-fail',
+                text: '',
+                parkedAt: baseNow - 20_000,
+                updatedAt: baseNow - 20_000,
+                images: [img1]
+              }
+            ],
+            deleted: []
+          })
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_COPY_LATEST)
+      assert.equal(double.calls.length, 1)
+      assert.equal(getInboxEntriesFromStorage(host).length, 0)
+      const copyItem = getLatestStatusBarById(host, 'copy')
+      assert.equal(copyItem.icon, 'warning')
+      assert.equal(copyItem.text, '复制失败')
+      assert.equal(copyItem.tone, 'danger')
+      assert.equal(
+        copyItem.tooltip?.split('\n').at(-1),
+        '上次 16:10：没能把图片放进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，另存为文件'
+      )
+
+      allWorkerAudits.push({
+        name: 'W3-06:image-only-fail',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+  })
+
+  test('W3-09b: parking the same screenshot twice via status bar returns neutral "已停放过", cleans up duplicate file, and writes nothing', async () => {
+    const baseNow = new Date(2026, 11, 10, 16, 15, 0).getTime()
+    const clock = new FakeClock(baseNow)
+    const pngBytes = makeTestPng(8192, 800, 600, 0x99)
+
+    const double = createExecDouble(
+      [
+        {
+          kind: 'ok',
+          stdout: JSON.stringify({ kind: 'image', w: 800, h: 600, bytes: pngBytes.byteLength }),
+          onExec: async (args) => {
+            await fs.writeFile(args[3], pngBytes)
+          }
+        },
+        {
+          kind: 'ok',
+          stdout: JSON.stringify({ kind: 'image', w: 800, h: 600, bytes: pngBytes.byteLength }),
+          onExec: async (args) => {
+            await fs.writeFile(args[3], pngBytes)
+          }
+        }
+      ],
+      { handleOsascriptInQueue: true }
+    )
+
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    // 1st park -> succeeds
+    await worker.command(COMMAND_PARK_CLIPBOARD)
+    const firstInbox = getInboxEntriesFromStorage(host)
+    assert.equal(firstInbox.length, 1)
+    const filesAfterFirst = await fs.readdir(currentTestImagesDir)
+    assert.equal(filesAfterFirst.length, 1)
+
+    // 2nd park of exact same screenshot 2 minutes later -> duplicate!
+    await clock.advance(2 * 60_000)
+    await worker.command(COMMAND_PARK_CLIPBOARD)
+
+    assert.equal(getInboxEntriesFromStorage(host).length, 1)
+    // Duplicate file MUST be cleaned up, leaving ONLY the original image file!
+    assert.deepEqual(await fs.readdir(currentTestImagesDir), filesAfterFirst)
+
+    const parkItem = getLatestStatusBarById(host, 'park')
+    assert.equal(parkItem.icon, 'check')
+    assert.equal(parkItem.text, '已停放过')
+    assert.equal(parkItem.tone, 'neutral')
+    assert.equal(
+      parkItem.tooltip?.split('\n').at(-1),
+      '上次 16:17：这段已经在 On Deck 里了（2 分钟前停放），没有重复添加'
+    )
+
+    allWorkerAudits.push({
+      name: 'W3-09b:image-duplicate',
+      host,
+      externalSetKeys: [],
+      allowWorkerParkWrites: true,
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
   })
 
   test('W2-15: across all worker tests, worker ONLY sets new inbox.* keys and ONLY deletes own older copied inbox.* keys, never writes drafts/compose/uiLocale/backups, ZERO refusals', () => {
@@ -3723,8 +4880,13 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }
   })
 
-  test('W2-16: across all worker tests, every executed binary is strictly in {/usr/bin/pbcopy, /usr/bin/pbpaste, <Orca.app>/Contents/Resources/bin/orca} without shell and logs contain ZERO clipboard/draft content', () => {
-    assert.ok(allRecordedCalls.length >= 20, 'expected recorded execFile calls from prior tests')
+  test('W2-16 & W3-11: across all worker tests, every executed binary is strictly in {/usr/bin/pbcopy, /usr/bin/pbpaste, /usr/bin/osascript, <Orca.app>/Contents/Resources/bin/orca} without shell, every osascript path is strictly inside temp imagesDir, and logs contain ZERO clipboard/draft/image/path content', () => {
+    assert.ok(allRecordedCalls.length >= 25, 'expected recorded execFile calls from prior tests')
+    const expectedScriptsDir = resolveDefaultScriptsDir()
+    const allowedScripts = new Set<string>([
+      path.join(expectedScriptsDir, CLIP_READ_SCRIPT),
+      path.join(expectedScriptsDir, CLIP_WRITE_SCRIPT)
+    ])
     const seenBinaries = new Set<string>()
     for (const call of allRecordedCalls) {
       seenBinaries.add(call.file)
@@ -3739,9 +4901,27 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         assert.equal(call.options.env?.LANG, 'en_US.UTF-8')
         assert.equal(call.options.env?.LC_CTYPE, 'UTF-8')
       }
+      if (call.file === OSASCRIPT_PATH) {
+        assert.equal(call.args.length, 4)
+        assert.equal(call.args[0], '-l')
+        assert.equal(call.args[1], 'JavaScript')
+        assert.ok(
+          allowedScripts.has(call.args[2]),
+          `unexpected osascript script path: ${call.args[2]}`
+        )
+        assert.equal(
+          allTestImagesDirs.some((dir) => call.args[3].startsWith(`${dir}/`)),
+          true,
+          `osascript target path outside temp imagesDir: ${call.args[3]}`
+        )
+        assert.equal(call.args[3].includes('Application Support/On Deck'), false)
+        assert.equal(call.options.timeout, OSASCRIPT_TIMEOUT_MS)
+        assert.equal(call.options.maxBuffer, OSASCRIPT_MAX_BUFFER_BYTES)
+      }
     }
     assert.ok(seenBinaries.has(PBCOPY_PATH), 'expected pbcopy to be exercised')
     assert.ok(seenBinaries.has(PBPASTE_PATH), 'expected pbpaste to be exercised')
+    assert.ok(seenBinaries.has(OSASCRIPT_PATH), 'expected osascript to be exercised')
     assert.ok(seenBinaries.has(EXPECTED_CLI_PATH), 'expected Orca CLI to be exercised')
 
     assert.ok(allSensitiveStrings.length >= 4, 'expected sensitive guard strings to be audited')
@@ -3752,6 +4932,23 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
           joined.includes(secret),
           false,
           `${audit.name} leaked sensitive content in worker logs`
+        )
+      }
+      assert.equal(
+        joined.includes('Application Support/On Deck'),
+        false,
+        `${audit.name} leaked real imagesDir path in worker logs`
+      )
+      assert.equal(
+        joined.includes(expectedScriptsDir),
+        false,
+        `${audit.name} leaked scriptsDir path in worker logs`
+      )
+      for (const dir of allTestImagesDirs) {
+        assert.equal(
+          joined.includes(dir),
+          false,
+          `${audit.name} leaked temp imagesDir path in worker logs`
         )
       }
     }
