@@ -6,8 +6,11 @@ import * as nodeFsPromises from 'node:fs/promises'
 import * as nodeOs from 'node:os'
 // @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
 import * as nodePath from 'node:path'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import { fileURLToPath as nodeFileURLToPath } from 'node:url'
 import { Button, Stack, h, storage } from 'orca'
 import type { JsonValue } from 'orca'
+import type { OrcaWorkerApi } from 'orca/worker'
 import {
   afterEach,
   assert,
@@ -33,6 +36,7 @@ import {
   OSASCRIPT_MAX_BUFFER_BYTES,
   OSASCRIPT_PATH,
   OSASCRIPT_TIMEOUT_MS,
+  PANEL_PING_WAIT_MS,
   PBCOPY_PATH,
   PBCOPY_TIMEOUT_MS,
   createWorker as createRawWorker,
@@ -88,7 +92,12 @@ interface NodeFsPromises {
   mkdtemp(prefix: string): Promise<string>
   rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   readdir(path: string): Promise<string[]>
+  readdir(
+    path: string,
+    options: { withFileTypes: true }
+  ): Promise<Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>>
   readFile(path: string): Promise<NodeBufferLike>
+  readFile(path: string, encoding: 'utf8'): Promise<string>
   writeFile(path: string, data: Uint8Array): Promise<void>
   unlink(path: string): Promise<void>
   utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
@@ -98,7 +107,13 @@ interface NodeFsPromises {
 const Buf = NodeBufferCtor as unknown as NodeBufferStatic
 const fs = nodeFsPromises as unknown as NodeFsPromises
 const os = nodeOs as unknown as { tmpdir(): string }
-const path = nodePath as unknown as { join(...parts: string[]): string; basename(p: string): string }
+const path = nodePath as unknown as {
+  join(...parts: string[]): string
+  dirname(p: string): string
+  basename(p: string): string
+  relative(from: string, to: string): string
+}
+const fileURLToPath = nodeFileURLToPath as unknown as (url: string) => string
 
 let currentTestImagesDir = ''
 const allTestImagesDirs: string[] = []
@@ -286,7 +301,18 @@ const allWorkerAudits: Array<{
   externalSetKeys: readonly string[]
   logs: readonly string[]
   refusals: readonly MockHostRefusal[]
+  allowToggleDeniedRefusals?: boolean
 }> = []
+
+async function triggerOpenAndExpireProbe(
+  worker: { command(commandId: string): Promise<unknown> },
+  clock: FakeClock
+): Promise<unknown> {
+  const pending = worker.command(COMMAND_OPEN)
+  await flushMicrotasks()
+  await clock.advance(PANEL_PING_WAIT_MS)
+  return await pending
+}
 
 async function flushMicrotasks(rounds = 12): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
@@ -1018,7 +1044,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       { host }
     )
 
-    const result = await worker.command(COMMAND_OPEN)
+    const result = await triggerOpenAndExpireProbe(worker, clock)
     assert.equal(result, undefined)
     assert.equal(double.calls.length, 1)
 
@@ -1060,7 +1086,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       }),
       { host: hostHelper }
     )
-    await workerHelper.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(workerHelper, clock)
     assert.equal(doubleHelper.calls.length, 1)
     assert.equal(doubleHelper.calls[0].file, DESKTOP_CLI_PATH)
 
@@ -1119,7 +1145,8 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         createWorker({
           execFile: double.execFile,
           getExecPath: () => mode.execPath,
-          getSystemLocale: () => 'zh-CN'
+          getSystemLocale: () => 'zh-CN',
+          pingWaitMs: 0
         }),
         { host }
       )
@@ -1166,14 +1193,14 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       { host }
     )
 
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     assert.equal(double.calls.length, 1)
     assert.equal(
       getLatestStatusBarById(host, 'count').tooltip,
       'On Deck · 还没有停放的草稿 · 在右侧栏点 ✎ 标签打开 On Deck'
     )
 
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     await worker.request('shown', { visible: true })
     await flushMicrotasks()
     assert.equal(double.calls.length, 2)
@@ -1220,7 +1247,8 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         createWorker({
           execFile: doubleZh.execFile,
           getExecPath: () => DEFAULT_EXEC_PATH,
-          getEnv: () => ({ LANG: 'en_US.UTF-8' })
+          getEnv: () => ({ LANG: 'en_US.UTF-8' }),
+          pingWaitMs: 0
         }),
         { host: hostZh }
       )
@@ -1252,7 +1280,8 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         createWorker({
           execFile: doubleEn.execFile,
           getExecPath: () => DEFAULT_EXEC_PATH,
-          getEnv: () => ({ LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' })
+          getEnv: () => ({ LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' }),
+          pingWaitMs: 0
         }),
         { host: hostEn }
       )
@@ -1329,7 +1358,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     await assert.rejects(() => worker.command('ondeck.copyLatest'))
     assert.equal(double.calls.length, 0)
 
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     assert.equal(double.calls.length, 1)
 
     allWorkerAudits.push({
@@ -1373,10 +1402,13 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   })
 })
 
-describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, strict host)', () => {
-  test('Y-06: manifest declares ONLY count statusBarItem and ONLY ondeck.open ("On Deck: Open") command; activate updates ONLY count', async () => {
-    assert.equal(manifest.version, '0.3.3')
-    assert.deepEqual(manifest.capabilities, [{ kind: 'storage:own' }])
+describe('On Deck v0.3.4 worker (Y-06, Y-07, Z-02, T4-01~T4-06, S5-01, count/open, images, GC, strict host)', () => {
+  test('Y-06: manifest declares ONLY count statusBarItem, ONLY ondeck.open ("On Deck: Open/Close") command, and ONLY storage:own + workspace:write capabilities; activate updates ONLY count', async () => {
+    assert.equal(manifest.version, '0.3.4')
+    assert.deepEqual(manifest.capabilities, [
+      { kind: 'storage:own' },
+      { kind: 'workspace:write' }
+    ])
     assert.equal(manifest.contributes.statusBarItems.length, 1)
     assert.deepEqual(
       manifest.contributes.statusBarItems.map((i) => ({
@@ -1387,7 +1419,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
       [{ id: 'count', icon: 'edit', command: COMMAND_OPEN }]
     )
     assert.deepEqual(manifest.contributes.commands, [
-      { id: COMMAND_OPEN, title: 'On Deck: Open' }
+      { id: COMMAND_OPEN, title: 'On Deck: Open/Close' }
     ])
 
     const clock = new FakeClock()
@@ -1458,7 +1490,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
     )
 
     // 1) count "打不开": wait 1.5s -> turns yellow; 4.9s still yellow; 5.0s restores with "1 on deck"
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     await clock.advance(PANEL_SHOWN_WAIT_MS)
     assert.equal(getLatestStatusBarById(host, 'count').text, '打不开')
     assert.equal(getLatestStatusBarById(host, 'count').tone, 'warning')
@@ -1475,7 +1507,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
     assert.equal(restoredCount.tone, 'neutral')
 
     // 2) Repeat open during active yellow warning cancels old timer cleanly and re-arms wait
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     await clock.advance(PANEL_SHOWN_WAIT_MS)
     assert.equal(getLatestStatusBarById(host, 'count').text, '打不开')
     await clock.advance(OPEN_MISS_MS)
@@ -1513,8 +1545,8 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
         { host }
       )
 
-      await worker.command(COMMAND_OPEN)
-      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+      await triggerOpenAndExpireProbe(worker, clock)
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 2)
 
       await clock.advance(1400)
       const ack = await worker.request('shown', { visible: true })
@@ -1558,8 +1590,8 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
         { host }
       )
 
-      await worker.command(COMMAND_OPEN)
-      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+      await triggerOpenAndExpireProbe(worker, clock)
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 2)
 
       await clock.advance(500)
       const ack = await worker.request('shown', { visible: false })
@@ -1613,8 +1645,8 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
         { host }
       )
 
-      await worker.command(COMMAND_OPEN)
-      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+      await triggerOpenAndExpireProbe(worker, clock)
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 2)
 
       await clock.advance(PANEL_SHOWN_WAIT_MS)
       const countMissed = getLatestStatusBarById(host, 'count')
@@ -1637,7 +1669,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
       await worker.deactivate()
     }
 
-    // Case 4: CLI fails -> does NOT post ping, uses V3 fallback tooltip, NOT yellow, has group lines
+    // Case 4: CLI fails -> does NOT post post-CLI ping (only the initial pre-CLI probe ping), uses V3 fallback tooltip, NOT yellow
     {
       const clock = new FakeClock(new Date(2026, 11, 10, 14, 48, 0).getTime())
       const double = createExecDouble([{ kind: 'error', error: { code: 1 } }])
@@ -1657,10 +1689,10 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
         { host }
       )
 
-      await worker.command(COMMAND_OPEN)
+      await triggerOpenAndExpireProbe(worker, clock)
       await clock.advance(PANEL_SHOWN_WAIT_MS + 1000)
 
-      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 0)
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
       const countFail = getLatestStatusBarById(host, 'count')
       assert.equal(countFail.tone, 'neutral')
       assert.equal(countFail.icon, 'edit')
@@ -1699,7 +1731,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
 
     assert.equal(getLatestStatusBarById(host, 'count').tooltip, `On Deck · No drafts parked · ${EN_GROUP_HINT}`)
 
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     await clock.advance(PANEL_SHOWN_WAIT_MS)
     const missed = getLatestStatusBarById(host, 'count')
     assert.equal(missed.text, "Can't open")
@@ -1821,7 +1853,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
     )
 
     // Trigger yellow open-miss on count
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     await clock.advance(PANEL_SHOWN_WAIT_MS)
     assert.equal(getLatestStatusBarById(host, 'count').text, '打不开')
     assert.equal(getLatestStatusBarById(host, 'count').tone, 'warning')
@@ -1855,7 +1887,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
     assert.equal(countRestored.tooltip?.startsWith('1 draft parked · Latest: 第一条中文草稿'), true)
 
     // Subsequent open-miss uses English label & English Last segment
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     await clock.advance(PANEL_SHOWN_WAIT_MS)
     const countNext = getLatestStatusBarById(host, 'count')
     assert.equal(countNext.text, "Can't open")
@@ -2789,7 +2821,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
     assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true)
 
     // 1) Trigger ondeck.open with NO panel check-in (group room open-miss)
-    await worker.command(COMMAND_OPEN)
+    await triggerOpenAndExpireProbe(worker, clock)
     await clock.advance(PANEL_SHOWN_WAIT_MS)
 
     const countMissed = getLatestStatusBarById(host, 'count')
@@ -2928,7 +2960,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
         { host }
       )
 
-      await worker.command(COMMAND_OPEN)
+      await triggerOpenAndExpireProbe(worker, clock)
       armedRejectCountOnce = true
       await clock.advance(PANEL_SHOWN_WAIT_MS)
       armedRejectCountOnce = false
@@ -3006,7 +3038,7 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
       )
 
       armedRejectAllCount = true
-      await worker.command(COMMAND_OPEN)
+      await triggerOpenAndExpireProbe(worker, clock)
       armedRejectAllCount = false
 
       assert.equal(observedCountCalls.length, 2, 'must NOT retry more than once when retry also fails')
@@ -3466,25 +3498,686 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
     await worker.deactivate()
   })
 
-  test('Y-07: across all worker tests, worker performs ZERO storage writes/deletes (not even inbox.*), ONLY updates count, runs strictly 3 fixed binaries without shell (ZERO pbpaste / clip-read.js), and leaks ZERO sensitive content', () => {
+  test('T4-01: fake clock — shown{visible:true} within 400ms calls commands.run({ action: "sidebar.right.toggle" }) once, skips CLI, keeps pencil normal', async () => {
+    assert.equal(PANEL_PING_WAIT_MS, 400)
+    const clock = new FakeClock(new Date(2026, 11, 10, 17, 0, 0).getTime())
+    const double = createExecDouble([{ kind: 'ok' }])
+    const host = mockHost({
+      capabilities: ['storage:own', 'workspace:write'],
+      storage: {
+        uiLocale: { v: 2, locale: 'en' },
+        drafts: toJsonDrafts({
+          v: 1,
+          items: [{ id: 'd-t401', text: 'Visible toggle test', parkedAt: 1000, updatedAt: 1000 }],
+          deleted: []
+        })
+      }
+    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    const statusBarCountBefore = getStatusBarUpdatesById(host, 'count').length
+    const openPromise = worker.command(COMMAND_OPEN)
+    await flushMicrotasks()
+
+    assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+    assert.equal(double.calls.length, 0)
+    assert.deepEqual(host.callsOf('commands.run'), [])
+
+    // At 300ms (< 400ms), panel replies shown{visible:true}
+    await clock.advance(300)
+    assert.equal(double.calls.length, 0)
+    assert.deepEqual(host.callsOf('commands.run'), [])
+
+    const ack = await worker.request('shown', { visible: true })
+    assert.deepEqual(ack, { ok: true })
+    await openPromise
+
+    assert.deepEqual(host.callsOf('commands.run'), [{ action: 'sidebar.right.toggle' }])
+    assert.equal(double.calls.length, 0, 'CLI must NOT run when panel is visible')
+    assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1, 'no post-CLI ping')
+
+    // Even after advancing past 400ms + 1500ms, pencil stays normal (not yellow, no Last line)
+    await clock.advance(PANEL_PING_WAIT_MS + PANEL_SHOWN_WAIT_MS + 500)
+    assert.equal(getStatusBarUpdatesById(host, 'count').length, statusBarCountBefore)
+    const countItem = getLatestStatusBarById(host, 'count')
+    assert.equal(countItem.tone, 'neutral')
+    assert.equal(countItem.icon, 'edit')
+    assert.equal(countItem.text, '1 on deck')
+    assert.equal(countItem.tooltip?.includes('Last '), false)
+    assert.equal(clock.pendingCount(), 0)
+
+    allWorkerAudits.push({
+      name: 'T4-01',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+  })
+
+  test('T4-02: fake clock — no shown within 400ms runs CLI plugin open, waits 1.5s, and calls commands.run 0 times', async () => {
+    const clock = new FakeClock(new Date(2026, 11, 10, 17, 5, 0).getTime())
+    const double = createExecDouble([{ kind: 'ok' }])
+    const host = mockHost({
+      capabilities: ['storage:own', 'workspace:write'],
+      storage: { uiLocale: { v: 2, locale: 'en' } }
+    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    const openPromise = worker.command(COMMAND_OPEN)
+    await flushMicrotasks()
+    assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+
+    // Still waiting at 399ms: neither CLI nor commands.run has fired yet
+    await clock.advance(PANEL_PING_WAIT_MS - 1)
+    assert.equal(double.calls.length, 0)
+    assert.deepEqual(host.callsOf('commands.run'), [])
+
+    // At 400ms: probe expires -> CLI plugin open runs and posts check-in ping
+    await clock.advance(1)
+    await openPromise
+
+    assert.equal(double.calls.length, 1)
+    assert.equal(double.calls[0].file, EXPECTED_CLI_PATH)
+    assert.deepEqual(double.calls[0].args, [
+      'plugin',
+      'open',
+      DEFAULT_PLUGIN_KEY,
+      '--panel',
+      'drafts',
+      '--json'
+    ])
+    assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 2)
+    assert.deepEqual(host.callsOf('commands.run'), [])
+
+    // Still waits 1.5s before turning yellow
+    await clock.advance(PANEL_SHOWN_WAIT_MS - 1)
+    assert.equal(getLatestStatusBarById(host, 'count').tone, 'neutral')
+    await clock.advance(1)
+    assert.equal(getLatestStatusBarById(host, 'count').tone, 'warning')
+    assert.equal(getLatestStatusBarById(host, 'count').text, "Can't open")
+    assert.deepEqual(host.callsOf('commands.run'), [])
+
+    allWorkerAudits.push({
+      name: 'T4-02',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+    assert.equal(clock.pendingCount(), 0)
+  })
+
+  test('T4-03: fake clock — shown{visible:false} within 400ms resolves probe immediately as not visible, runs CLI, 0 commands.run', async () => {
+    const clock = new FakeClock(new Date(2026, 11, 10, 17, 10, 0).getTime())
+    const double = createExecDouble([{ kind: 'ok' }])
+    const host = mockHost({
+      capabilities: ['storage:own', 'workspace:write'],
+      storage: { uiLocale: { v: 2, locale: 'en' } }
+    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    const openPromise = worker.command(COMMAND_OPEN)
+    await flushMicrotasks()
+    await clock.advance(150)
+    assert.equal(double.calls.length, 0)
+
+    // shown{visible:false} at 150ms immediately resolves probe -> CLI runs BEFORE 400ms!
+    const ack = await worker.request('shown', { visible: false })
+    assert.deepEqual(ack, { ok: true })
+    await openPromise
+
+    assert.equal(double.calls.length, 1, 'CLI should run immediately without waiting full 400ms')
+    assert.deepEqual(host.callsOf('commands.run'), [])
+    assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 2)
+
+    await clock.advance(PANEL_SHOWN_WAIT_MS)
+    assert.equal(getLatestStatusBarById(host, 'count').tone, 'warning')
+    assert.equal(getLatestStatusBarById(host, 'count').text, "Can't open")
+    assert.deepEqual(host.callsOf('commands.run'), [])
+
+    allWorkerAudits.push({
+      name: 'T4-03',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+    assert.equal(clock.pendingCount(), 0)
+  })
+
+  test('T4-04: fake clock — late shown{visible:true} at 450ms (after 400ms probe expiry) does NOT trigger commands.run', async () => {
+    // Subcase A: CLI is still in flight at 450ms when late shown{visible:true} arrives
+    {
+      const clock = new FakeClock(new Date(2026, 11, 10, 17, 15, 0).getTime())
+      const double = createExecDouble([{ kind: 'deferred' }])
+      const host = mockHost({
+        capabilities: ['storage:own', 'workspace:write'],
+        storage: { uiLocale: { v: 2, locale: 'en' } }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      const openPromise = worker.command(COMMAND_OPEN)
+      await flushMicrotasks()
+
+      // At 400ms: probe expires, CLI starts running (still deferred)
+      await clock.advance(PANEL_PING_WAIT_MS)
+      assert.equal(double.calls.length, 1)
+      assert.deepEqual(host.callsOf('commands.run'), [])
+
+      // At 450ms: late shown{visible:true} arrives while CLI is running -> must NOT call commands.run!
+      await clock.advance(50)
+      await worker.request('shown', { visible: true })
+      assert.deepEqual(host.callsOf('commands.run'), [])
+
+      // Release CLI -> finishes cleanly without false warning or toggle
+      double.releaseDeferred(0)
+      await openPromise
+      await clock.advance(PANEL_SHOWN_WAIT_MS + 500)
+
+      assert.deepEqual(host.callsOf('commands.run'), [])
+      assert.equal(double.calls.length, 1)
+      assert.equal(getLatestStatusBarById(host, 'count').tone, 'neutral')
+
+      allWorkerAudits.push({
+        name: 'T4-04:in-flight-cli',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+      assert.equal(clock.pendingCount(), 0)
+    }
+
+    // Subcase B: CLI already resolved at 400ms, late shown{visible:true} arrives at 450ms during 1.5s wait
+    {
+      const clock = new FakeClock(new Date(2026, 11, 10, 17, 16, 0).getTime())
+      const double = createExecDouble([{ kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own', 'workspace:write'],
+        storage: { uiLocale: { v: 2, locale: 'en' } }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await triggerOpenAndExpireProbe(worker, clock)
+      assert.equal(double.calls.length, 1)
+      assert.deepEqual(host.callsOf('commands.run'), [])
+
+      // At 450ms: late shown{visible:true} arrives -> clears 1.5s check-in, NEVER calls commands.run
+      await clock.advance(50)
+      await worker.request('shown', { visible: true })
+      await clock.advance(PANEL_SHOWN_WAIT_MS + 500)
+
+      assert.deepEqual(host.callsOf('commands.run'), [])
+      assert.equal(double.calls.length, 1)
+      assert.equal(getLatestStatusBarById(host, 'count').tone, 'neutral')
+
+      allWorkerAudits.push({
+        name: 'T4-04:post-cli-wait',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+      assert.equal(clock.pendingCount(), 0)
+    }
+  })
+
+  test('T4-05: capability_denied and host.has("commands.run") === false do not collapse, skip CLI, do not throw, keep pencil normal, and log toggle_denied AT MOST ONCE per worker run', async () => {
+    // Part (a): Host denies workspace:write -> commands.run rejects with capability_denied
+    {
+      const clock = new FakeClock(new Date(2026, 11, 10, 17, 20, 0).getTime())
+      const double = createExecDouble([{ kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: { v: 2, locale: 'en' } }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      // Click 3 times while panel is visible -> every click hits capability_denied, NEVER throws, NEVER runs CLI, logs toggle_denied ONCE
+      for (let i = 0; i < 3; i += 1) {
+        const openPromise = worker.command(COMMAND_OPEN)
+        await flushMicrotasks()
+        await clock.advance(100)
+        await worker.request('shown', { visible: true })
+        await openPromise
+      }
+
+      assert.equal(double.calls.length, 0, 'CLI must NOT run on capability_denied')
+      assert.equal(host.callsOf('commands.run').length, 3)
+      for (const params of host.callsOf('commands.run')) {
+        assert.deepEqual(params, { action: 'sidebar.right.toggle' })
+      }
+      assert.equal(
+        worker.logs.filter((line) => line === 'toggle_denied').length,
+        1,
+        'toggle_denied must be logged at most once per worker activation'
+      )
+      assert.equal(getLatestStatusBarById(host, 'count').tone, 'neutral')
+      assert.equal(getLatestStatusBarById(host, 'count').icon, 'edit')
+      assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('Last '), false)
+
+      allWorkerAudits.push({
+        name: 'T4-05:capability-denied',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals],
+        allowToggleDeniedRefusals: true
+      })
+      await worker.deactivate()
+      assert.equal(clock.pendingCount(), 0)
+    }
+
+    // Part (b): host.has('commands.run') === false -> NEVER calls commands.run, NEVER runs CLI, logs toggle_denied ONCE
+    {
+      const clock = new FakeClock(new Date(2026, 11, 10, 17, 25, 0).getTime())
+      const double = createExecDouble([{ kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own', 'workspace:write'],
+        storage: { uiLocale: { v: 2, locale: 'en' } }
+      })
+      const baseWorker = createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      })
+      const wrappedModule = {
+        default: (orca: OrcaWorkerApi) =>
+          baseWorker.default({
+            ...orca,
+            host: {
+              call: orca.host.call.bind(orca.host),
+              has: (method: string) =>
+                method === 'commands.run' ? false : orca.host.has(method)
+            }
+          }),
+        deactivate: () => baseWorker.deactivate()
+      }
+      const worker = await mountWorker(wrappedModule, { host })
+
+      for (let i = 0; i < 3; i += 1) {
+        const openPromise = worker.command(COMMAND_OPEN)
+        await flushMicrotasks()
+        await clock.advance(100)
+        await worker.request('shown', { visible: true })
+        await openPromise
+      }
+
+      assert.deepEqual(host.callsOf('commands.run'), [], 'must not call commands.run when host.has returns false')
+      assert.equal(double.calls.length, 0, 'CLI must NOT run when host.has returns false')
+      assert.equal(
+        worker.logs.filter((line) => line === 'toggle_denied').length,
+        1,
+        'toggle_denied must be logged at most once per worker activation'
+      )
+      assert.equal(getLatestStatusBarById(host, 'count').tone, 'neutral')
+      assert.equal(getLatestStatusBarById(host, 'count').icon, 'edit')
+
+      allWorkerAudits.push({
+        name: 'T4-05:host-has-false',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+      assert.equal(clock.pendingCount(), 0)
+    }
+
+    // Part (c): Non-capability_denied error (e.g. action_failed) caught cleanly, code-only log, no CLI, no yellow
+    {
+      const secretMsg = 'SECRET_TOGGLE_ERR_PATH_T405'
+      allSensitiveStrings.push(secretMsg)
+      const clock = new FakeClock(new Date(2026, 11, 10, 17, 26, 0).getTime())
+      const double = createExecDouble([{ kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own', 'workspace:write'],
+        storage: { uiLocale: { v: 2, locale: 'en' } },
+        results: {
+          'commands.run': () => {
+            throw hostError('action_failed', `failed at ${secretMsg}`)
+          }
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      const openPromise = worker.command(COMMAND_OPEN)
+      await flushMicrotasks()
+      await clock.advance(50)
+      await worker.request('shown', { visible: true })
+      await openPromise
+
+      assert.equal(double.calls.length, 0)
+      assert.deepEqual(host.callsOf('commands.run'), [{ action: 'sidebar.right.toggle' }])
+      assert.equal(worker.logs.includes('toggle_denied'), false)
+      assert.ok(worker.logs.some((line) => line === 'ondeck.toggle failed: code=action_failed'))
+      assert.equal(worker.logs.join('\n').includes(secretMsg), false)
+      assert.equal(getLatestStatusBarById(host, 'count').tone, 'neutral')
+
+      allWorkerAudits.push({
+        name: 'T4-05:action-failed',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+      assert.equal(clock.pendingCount(), 0)
+    }
+  })
+
+  test('T4-06: double-click during first 400ms wait serializes one-at-a-time and re-evaluates on second click (open->open stays open; open->visible toggles closed)', async () => {
+    // Subcase A: Click 1 & Click 2 arrive 100ms apart; panel doesn't reply in either 400ms probe -> both run CLI sequentially, 0 commands.run
+    {
+      const clock = new FakeClock(new Date(2026, 11, 10, 17, 30, 0).getTime())
+      const double = createExecDouble([{ kind: 'ok' }, { kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own', 'workspace:write'],
+        storage: { uiLocale: { v: 2, locale: 'en' } }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      const firstClick = worker.command(COMMAND_OPEN)
+      await flushMicrotasks()
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+
+      // Second click arrives while first click is inside its 400ms probe -> queued, does NOT post a second probe yet
+      await clock.advance(100)
+      const secondClick = worker.command(COMMAND_OPEN)
+      await flushMicrotasks()
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+      assert.equal(double.calls.length, 0)
+
+      // First click's 400ms probe finishes at +300ms -> CLI #1 runs, post-CLI ping #2 fires, then click 2 starts probe ping #3!
+      await clock.advance(PANEL_PING_WAIT_MS - 100)
+      await firstClick
+      assert.equal(double.calls.length, 1)
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 3)
+      assert.deepEqual(host.callsOf('commands.run'), [])
+
+      // Second click's 400ms probe expires without reply -> CLI #2 runs (panel stays open), 0 commands.run
+      await clock.advance(PANEL_PING_WAIT_MS)
+      await secondClick
+      assert.equal(double.calls.length, 2)
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 4)
+      assert.deepEqual(host.callsOf('commands.run'), [])
+
+      allWorkerAudits.push({
+        name: 'T4-06:open-then-no-reply',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+      assert.equal(clock.pendingCount(), 0)
+    }
+
+    // Subcase B: Click 1 opens via CLI; queued Click 2 probes and gets shown{visible:true} -> toggles closed once!
+    {
+      const clock = new FakeClock(new Date(2026, 11, 10, 17, 35, 0).getTime())
+      const double = createExecDouble([{ kind: 'ok' }, { kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own', 'workspace:write'],
+        storage: { uiLocale: { v: 2, locale: 'en' } }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      const firstClick = worker.command(COMMAND_OPEN)
+      await flushMicrotasks()
+      await clock.advance(100)
+      const secondClick = worker.command(COMMAND_OPEN)
+      await flushMicrotasks()
+      assert.equal(worker.posts.filter((p) => p.event === 'ping').length, 1)
+
+      // First click probe times out -> runs CLI #1 -> finishes -> second click starts its 400ms probe
+      await clock.advance(PANEL_PING_WAIT_MS - 100)
+      await firstClick
+      assert.equal(double.calls.length, 1)
+      assert.deepEqual(host.callsOf('commands.run'), [])
+
+      // Panel is now open and replies shown{visible:true} at +120ms during second click's probe -> toggles closed!
+      await clock.advance(120)
+      await worker.request('shown', { visible: true })
+      await secondClick
+
+      assert.equal(double.calls.length, 1, 'second click must toggle closed, NOT re-run CLI')
+      assert.deepEqual(host.callsOf('commands.run'), [{ action: 'sidebar.right.toggle' }])
+
+      // Advance past 1.5s: click 1's open-check timer was cleared, so pencil stays normal
+      await clock.advance(PANEL_SHOWN_WAIT_MS + 500)
+      assert.equal(getLatestStatusBarById(host, 'count').tone, 'neutral')
+
+      allWorkerAudits.push({
+        name: 'T4-06:open-then-visible',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+      assert.equal(clock.pendingCount(), 0)
+    }
+  })
+
+  test('S5-01: static guard — manifest declares exact v0.3.4 caps/command, commands.run appears EXACTLY ONCE in production src/ with hard-coded literal sidebar.right.toggle, and ZERO workspace/editor/project/terminal calls', async () => {
+    assert.equal(manifest.version, '0.3.4')
+    assert.deepEqual(manifest.capabilities, [
+      { kind: 'storage:own' },
+      { kind: 'workspace:write' }
+    ])
+    assert.deepEqual(manifest.contributes.commands, [
+      { id: COMMAND_OPEN, title: 'On Deck: Open/Close' }
+    ])
+    assert.deepEqual(manifest.contributes.statusBarItems, [
+      { id: 'count', icon: 'edit', command: COMMAND_OPEN }
+    ])
+
+    const srcRoot = path.dirname(fileURLToPath(import.meta.url))
+    const productionFiles: string[] = []
+    async function walkProdTs(dir: string): Promise<void> {
+      const entries = await fs.readdir(dir, { withFileTypes: true })
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name)
+        const relPath = path.relative(srcRoot, fullPath)
+        if (entry.isDirectory()) {
+          if (relPath === 'test-support' || relPath.startsWith('test-support/')) {
+            continue
+          }
+          await walkProdTs(fullPath)
+        } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
+          productionFiles.push(fullPath)
+        }
+      }
+    }
+    await walkProdTs(srcRoot)
+    assert.ok(productionFiles.length >= 5, `expected production .ts files under src/, got ${productionFiles.length}`)
+
+    const commandsRunMatches: Array<{ file: string; line: number; text: string }> = []
+    const forbiddenPatterns: Array<{ name: string; regex: RegExp }> = [
+      { name: 'workspace.*', regex: /\bworkspace\./g },
+      { name: 'editor.open', regex: /\beditor\.open\b/g },
+      { name: 'project.setHidden', regex: /\bproject\.setHidden\b/g },
+      { name: 'terminal.focus', regex: /\bterminal\.focus\b/g },
+      { name: 'terminal.create', regex: /\bterminal\.create\b/g },
+      { name: 'terminal.close', regex: /\bterminal\.close\b/g },
+      { name: 'terminal.sendText', regex: /\bterminal\.sendText\b/g }
+    ]
+
+    for (const file of productionFiles) {
+      const content = await fs.readFile(file, 'utf8')
+      const rel = path.relative(srcRoot, file)
+      const lines = content.split('\n')
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]
+        const matches = line.match(/commands\.run/g)
+        if (matches) {
+          for (let m = 0; m < matches.length; m += 1) {
+            commandsRunMatches.push({ file: rel, line: i + 1, text: line })
+          }
+        }
+      }
+      for (const fp of forbiddenPatterns) {
+        assert.equal(
+          fp.regex.test(content),
+          false,
+          `forbidden host API reference ${fp.name} found in production file src/${rel}`
+        )
+      }
+    }
+
+    assert.equal(
+      commandsRunMatches.length,
+      1,
+      `commands.run must appear EXACTLY ONCE in production src/, found ${commandsRunMatches.length}: ${JSON.stringify(commandsRunMatches)}`
+    )
+    assert.equal(commandsRunMatches[0].file, 'worker.ts')
+    assert.match(
+      commandsRunMatches[0].text,
+      /['"]commands\.run['"].*action:\s*['"]sidebar\.right\.toggle['"]/,
+      `commands.run must bind hard-coded literal action 'sidebar.right.toggle': ${commandsRunMatches[0].text}`
+    )
+
+    // Verify no variable or dynamic action reaches orca.host.call for commands.run in src/worker.ts
+    const workerSrc = await fs.readFile(path.join(srcRoot, 'worker.ts'), 'utf8')
+    const hostCallMatches = workerSrc.match(/orca\.host\.call\([^)]*\)/g) ?? []
+    assert.ok(hostCallMatches.length >= 2, 'expected statusBar.update and TOGGLE_RIGHT_SIDEBAR host calls')
+    for (const callExpr of hostCallMatches) {
+      const isStatusBar = callExpr.includes("'statusBar.update'")
+      const isHardCodedToggle = callExpr.includes(
+        'TOGGLE_RIGHT_SIDEBAR.method, TOGGLE_RIGHT_SIDEBAR.params'
+      )
+      assert.ok(
+        isStatusBar || isHardCodedToggle,
+        `unexpected orca.host.call in src/worker.ts: ${callExpr}`
+      )
+    }
+  })
+
+  test('Y-07: across all worker tests, worker performs ZERO storage writes/deletes (not even inbox.*), ONLY updates count, ONLY calls commands.run with literal sidebar.right.toggle, runs strictly 3 fixed binaries without shell (ZERO pbpaste / clip-read.js), and leaks ZERO sensitive content', () => {
     assert.ok(allWorkerAudits.length >= 20, `expected audits from all worker tests, got ${allWorkerAudits.length}`)
 
     const allowedMethods = new Set([
       'storage.get',
       'storage.keys',
       'storage.set',
-      'statusBar.update'
+      'statusBar.update',
+      'commands.run'
     ])
 
     for (const audit of allWorkerAudits) {
-      assert.deepEqual(audit.refusals, [], `${audit.name} had worker refusals`)
-      assert.deepEqual(audit.host.refusals, [], `${audit.name} had host refusals`)
+      if (audit.allowToggleDeniedRefusals) {
+        assert.ok(audit.refusals.length > 0, `${audit.name} expected intentional capability_denied refusal`)
+        for (const refusal of [...audit.refusals, ...audit.host.refusals]) {
+          assert.equal(refusal.method, 'commands.run', `${audit.name} unexpected refused method: ${refusal.method}`)
+          assert.equal(refusal.code, 'capability_denied', `${audit.name} unexpected refusal code: ${refusal.code}`)
+        }
+      } else {
+        assert.deepEqual(audit.refusals, [], `${audit.name} had worker refusals`)
+        assert.deepEqual(audit.host.refusals, [], `${audit.name} had host refusals`)
+      }
 
       for (const call of audit.host.calls) {
         assert.ok(
           allowedMethods.has(call.method),
           `${audit.name} called unexpected host method: ${call.method}`
         )
+        if (call.method === 'commands.run') {
+          assert.deepEqual(
+            call.params,
+            { action: 'sidebar.right.toggle' },
+            `${audit.name} called commands.run with unexpected action`
+          )
+        }
         if (call.method === 'statusBar.update') {
           const p = call.params as StatusBarUpdateParams
           assert.equal(p.id, 'count', `${audit.name} updated non-count status bar item: ${p.id}`)

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "on-deck",
   "name": "On Deck",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Park and copy draft messages in Orca.",
   "engines": {
     "orca": ">=1.4.301"
@@ -24,7 +24,7 @@
     "commands": [
       {
         "id": "ondeck.open",
-        "title": "On Deck: Open"
+        "title": "On Deck: Open/Close"
       }
     ],
     "statusBarItems": [
@@ -38,6 +38,9 @@
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }

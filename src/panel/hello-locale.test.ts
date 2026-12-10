@@ -414,7 +414,7 @@ describe('On Deck v0.3.2 Y1: waitForPanelLocale & hello handshake (AC-44, Y-02 ~
     await dispose()
   })
 
-  test('manifest & index.html Y1 checks: ondeck.open title is "On Deck: Open" and inline early-theme capture precedes main.ts', () => {
+  test('manifest & index.html Y1/Z1 checks: ondeck.open title is "On Deck: Open/Close" and inline early-theme capture precedes main.ts', () => {
     const cwd = (globalThis as unknown as { process: { cwd(): string } }).process.cwd()
     const manifestRaw = readFileSync(resolve(cwd, 'orca-plugin.json'), 'utf8')
     const manifest = JSON.parse(manifestRaw) as {
@@ -422,7 +422,7 @@ describe('On Deck v0.3.2 Y1: waitForPanelLocale & hello handshake (AC-44, Y-02 ~
     }
     const openCmd = manifest.contributes.commands.find((c) => c.id === 'ondeck.open')
     assert.ok(openCmd, 'ondeck.open command must exist in manifest')
-    assert.equal(openCmd.title, 'On Deck: Open')
+    assert.equal(openCmd.title, 'On Deck: Open/Close')
 
     const indexHtml = readFileSync(resolve(cwd, 'src/panel/index.html'), 'utf8')
     const inlineIdx = indexHtml.indexOf('__ondeckHelloThemeSeen')

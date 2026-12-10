@@ -60,10 +60,13 @@ export const PBCOPY_TIMEOUT_MS = 3000
 export const OSASCRIPT_TIMEOUT_MS = 5000
 export const OSASCRIPT_MAX_BUFFER_BYTES = 65536
 export const ORCA_OPEN_TIMEOUT_MS = 5000
+export const PANEL_PING_WAIT_MS = 400
 export const CLIP_WRITE_SCRIPT = 'clip-write.js'
 export const DEFAULT_PLUGIN_KEY = 'local.on-deck'
 
 export const COMMAND_OPEN = 'ondeck.open'
+
+const TOGGLE_RIGHT_SIDEBAR = { method: 'commands.run', params: { action: 'sidebar.right.toggle' } } as const
 
 type StatusBarItemId = 'count'
 type StatusBarIcon = 'edit' | 'info'
@@ -116,6 +119,7 @@ export interface WorkerDeps {
   now: () => number
   setTimeout: (fn: () => void, ms: number) => TimerHandle
   clearTimeout: (handle: TimerHandle) => void
+  pingWaitMs?: number
   pluginKey?: string
   imagesDir?: string
   scriptsDir?: string
@@ -274,6 +278,22 @@ function isInvalidParamsError(error: unknown): boolean {
   return false
 }
 
+function isCapabilityDeniedError(error: unknown): boolean {
+  if (extractErrorCode(error, '') === 'capability_denied') {
+    return true
+  }
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string' && message.includes('capability_denied')) {
+      return true
+    }
+  }
+  if (typeof error === 'string' && error.includes('capability_denied')) {
+    return true
+  }
+  return false
+}
+
 export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInstance {
   const deps: WorkerDeps = {
     execFile: overrides?.execFile ?? defaultDeps.execFile,
@@ -282,6 +302,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     now: overrides?.now ?? defaultDeps.now,
     setTimeout: overrides?.setTimeout ?? defaultDeps.setTimeout,
     clearTimeout: overrides?.clearTimeout ?? defaultDeps.clearTimeout,
+    pingWaitMs: overrides?.pingWaitMs,
     pluginKey: overrides?.pluginKey,
     imagesDir: overrides?.imagesDir,
     scriptsDir: overrides?.scriptsDir,
@@ -319,6 +340,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     disposed = false
 
     let openFailed = false
+    let hasLoggedToggleDenied = false
     let cachedUiLocale: string | null = null
     let localeSeq = 0
     let lastShownVisibleSeq = 0
@@ -328,10 +350,14 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     let countRefreshSeq = 0
     let openCheckTimer: TimerHandle | null = null
     let openCheckToken = 0
+    let pingProbeTimer: TimerHandle | null = null
+    let pingProbeToken = 0
+    let pingProbeResolve: ((visible: boolean) => void) | null = null
     let gcTimer: TimerHandle | null = null
     let gcToken = 0
     let gcTail: Promise<void> = Promise.resolve()
     let commandTail: Promise<void> = Promise.resolve()
+    const pingWaitMs = deps.pingWaitMs ?? PANEL_PING_WAIT_MS
 
     const imageStore: ImageStore = createImageStore({
       dir: deps.imagesDir ?? getDefaultImagesDir(),
@@ -363,6 +389,19 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       openCheckToken += 1
     }
 
+    function settlePingProbe(visible: boolean): void {
+      if (pingProbeTimer !== null) {
+        deps.clearTimeout(pingProbeTimer)
+        pingProbeTimer = null
+      }
+      pingProbeToken += 1
+      const resolve = pingProbeResolve
+      pingProbeResolve = null
+      if (resolve) {
+        resolve(visible)
+      }
+    }
+
     function clearGcTimer(): void {
       if (gcTimer !== null) {
         deps.clearTimeout(gcTimer)
@@ -374,6 +413,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     activeCleanup = () => {
       clearCountTimer()
       clearOpenCheckTimer()
+      settlePingProbe(false)
       clearGcTimer()
       imageStore.dispose()
     }
@@ -805,11 +845,62 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       })
     }
 
+    function logToggleDeniedOnce(): void {
+      if (hasLoggedToggleDenied) return
+      hasLoggedToggleDenied = true
+      orca.log('toggle_denied')
+    }
+
+    function probePanelVisible(): Promise<boolean> {
+      if (disposed) return Promise.resolve(false)
+      settlePingProbe(false)
+      return new Promise<boolean>((resolve) => {
+        const token = ++pingProbeToken
+        pingProbeResolve = resolve
+        pingProbeTimer = deps.setTimeout(() => {
+          if (pingProbeToken !== token) return
+          settlePingProbe(false)
+        }, pingWaitMs)
+
+        try {
+          orca.panels.post('ping', {})
+        } catch (err) {
+          orca.log(`ondeck.open ping failed: code=${extractErrorCode(err, 'post_error')}`)
+          settlePingProbe(false)
+        }
+      })
+    }
+
+    async function toggleRightSidebar(): Promise<void> {
+      if (disposed) return
+      if (typeof orca.host.has === 'function' && !orca.host.has(TOGGLE_RIGHT_SIDEBAR.method)) {
+        logToggleDeniedOnce()
+        return
+      }
+      try {
+        await orca.host.call(TOGGLE_RIGHT_SIDEBAR.method, TOGGLE_RIGHT_SIDEBAR.params)
+      } catch (err) {
+        if (isCapabilityDeniedError(err)) {
+          logToggleDeniedOnce()
+          return
+        }
+        orca.log(`ondeck.toggle failed: code=${extractErrorCode(err, 'toggle_error')}`)
+      }
+    }
+
     async function handleOpen(): Promise<void> {
       if (disposed) return
-      const seqAtStart = lastShownVisibleSeq
       clearOpenCheckTimer()
 
+      const isVisible = await probePanelVisible()
+      if (disposed) return
+
+      if (isVisible) {
+        await toggleRightSidebar()
+        return
+      }
+
+      const seqAtStart = lastShownVisibleSeq
       const ok = await openPanel()
       if (disposed) return
 
@@ -874,13 +965,18 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
 
     disposables.push(
       orca.panels.handle('shown', async (input) => {
-        if (input && input.visible === true) {
-          lastShownVisibleSeq += 1
-          if (openCheckTimer !== null) {
-            clearOpenCheckTimer()
-            countLastLine = undefined
-            clearCountTimer()
-            void refreshStatusBar()
+        if (input && typeof input.visible === 'boolean') {
+          if (pingProbeResolve !== null) {
+            settlePingProbe(input.visible)
+          }
+          if (input.visible === true) {
+            lastShownVisibleSeq += 1
+            if (openCheckTimer !== null) {
+              clearOpenCheckTimer()
+              countLastLine = undefined
+              clearCountTimer()
+              void refreshStatusBar()
+            }
           }
         }
         return { ok: true }

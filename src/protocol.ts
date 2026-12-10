@@ -58,7 +58,7 @@ declare module 'orca' {
   }
 
   interface PluginPanelEvents {
-    /** Posted by worker after `ondeck.open` CLI succeeds so open panels report `shown`. */
+    /** Posted by worker on `ondeck.open` (before toggling and after CLI open) so open panels report `shown`. */
     ping: Record<string, never>
   }
 }
