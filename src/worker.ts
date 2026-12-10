@@ -1,16 +1,36 @@
 // @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
 import { execFile as nodeExecFile } from 'node:child_process'
-import type { Disposable, OrcaWorkerApi } from 'orca/worker'
+import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import './protocol'
-import { getMessages } from './i18n'
+import { formatClockTime, formatRelativeTime, getMessages } from './i18n'
 import {
+  COPY_PREVIEW_CHARS,
+  MAX_CLIPBOARD_BYTES,
+  MAX_DRAFT_LENGTH,
+  OPEN_MISS_MS,
+  PANEL_SHOWN_WAIT_MS,
+  RESULT_MS_OK,
+  RESULT_MS_WARN,
+  SCHEMA_VERSION,
   STORAGE_KEY_DRAFTS,
+  STORAGE_KEY_UI_LOCALE,
   TOOLTIP_PREVIEW_CHARS,
+  applyInbox,
   countParked,
-  getLatestDraft,
+  decidePark,
+  formatNumber,
+  getCopyText,
+  isInboxKey,
+  makeInboxKey,
   parseDrafts,
+  parseInboxOp,
+  parseUiLocale,
+  pickLatest,
   truncatePreview,
-  type DraftsData
+  type DraftsData,
+  type InboxCopiedOp,
+  type InboxEntry,
+  type InboxParkOp
 } from './model'
 
 declare const process: {
@@ -19,13 +39,21 @@ declare const process: {
 }
 
 export const PBCOPY_PATH = '/usr/bin/pbcopy'
+export const PBPASTE_PATH = '/usr/bin/pbpaste'
 export const PBCOPY_TIMEOUT_MS = 3000
+export const PBPASTE_TIMEOUT_MS = 3000
 export const ORCA_OPEN_TIMEOUT_MS = 5000
 export const DEFAULT_PLUGIN_KEY = 'local.on-deck'
 
-const STATUS_BAR_ITEM_ID = 'count'
-const STATUS_BAR_ICON = 'edit' as const
-const COMMAND_OPEN = 'ondeck.open'
+export const COMMAND_OPEN = 'ondeck.open'
+export const COMMAND_PARK_CLIPBOARD = 'ondeck.parkClipboard'
+export const COMMAND_COPY_LATEST = 'ondeck.copyLatest'
+
+type StatusBarItemId = 'park' | 'copy' | 'count'
+type StatusBarIcon = 'download' | 'copy' | 'edit' | 'check' | 'info' | 'warning'
+type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+
+export type TimerHandle = unknown
 
 export interface ExecFileError {
   code?: string | number | null
@@ -36,6 +64,8 @@ export interface ExecFileError {
 
 export interface ExecFileOptions {
   timeout?: number
+  maxBuffer?: number
+  encoding?: string
   env?: Record<string, string | undefined>
 }
 
@@ -67,6 +97,9 @@ export interface WorkerDeps {
   getExecPath: () => string
   getSystemLocale: () => string
   getEnv: () => Record<string, string | undefined>
+  now: () => number
+  setTimeout: (fn: () => void, ms: number) => TimerHandle
+  clearTimeout: (handle: TimerHandle) => void
   pluginKey?: string
 }
 
@@ -75,11 +108,23 @@ export type WorkerModuleInstance = {
   deactivate: () => void
 }
 
+type ReadWorkerViewResult =
+  | { status: 'ok'; view: DraftsData; entries: InboxEntry[] }
+  | { status: 'error' }
+
+type ReadClipboardResult =
+  | { status: 'ok'; text: string }
+  | { status: 'too_large' }
+  | { status: 'error' }
+
 const defaultDeps: WorkerDeps = {
   execFile: nodeExecFile as ExecFileFn,
   getExecPath: () => process.execPath,
   getSystemLocale: () => Intl.DateTimeFormat().resolvedOptions().locale,
-  getEnv: () => process.env
+  getEnv: () => process.env,
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle as number)
 }
 
 /**
@@ -126,6 +171,13 @@ function formatExecError(error: ExecFileError | null | undefined): string {
   return parts.length > 0 ? parts.join(' ') : 'unknown_error'
 }
 
+function isMaxBufferError(error: ExecFileError | null | undefined): boolean {
+  if (!error) return false
+  if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return true
+  if (typeof error.message === 'string' && /maxBuffer/i.test(error.message)) return true
+  return false
+}
+
 function extractErrorCode(error: unknown, fallback: string): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as { code?: unknown }).code
@@ -142,14 +194,27 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     getExecPath: overrides?.getExecPath ?? defaultDeps.getExecPath,
     getSystemLocale: overrides?.getSystemLocale ?? defaultDeps.getSystemLocale,
     getEnv: overrides?.getEnv ?? defaultDeps.getEnv,
+    now: overrides?.now ?? defaultDeps.now,
+    setTimeout: overrides?.setTimeout ?? defaultDeps.setTimeout,
+    clearTimeout: overrides?.clearTimeout ?? defaultDeps.clearTimeout,
     pluginKey: overrides?.pluginKey
   }
 
   let disposables: Disposable[] = []
+  let activeCleanup: (() => void) | null = null
   let disposed = false
 
   function deactivate(): void {
     disposed = true
+    const cleanup = activeCleanup
+    activeCleanup = null
+    if (cleanup) {
+      try {
+        cleanup()
+      } catch {
+        // Ignore cleanup errors during deactivation.
+      }
+    }
     const toDispose = disposables
     disposables = []
     for (const item of toDispose) {
@@ -166,55 +231,269 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     disposed = false
 
     let openFailed = false
-    let refreshSeq = 0
+    let cachedUiLocale: string | null = null
+    let localeSeq = 0
+    let parkIdSeq = 0
+    let copiedKeySeq = 0
+    let lastShownVisibleSeq = 0
+    let openCheckTimer: TimerHandle | null = null
+    let openCheckToken = 0
+    let commandTail: Promise<void> = Promise.resolve()
 
-    async function readDraftsSafe(): Promise<DraftsData | null> {
+    const lastLines: Record<StatusBarItemId, string | undefined> = {
+      park: undefined,
+      copy: undefined,
+      count: undefined
+    }
+
+    const itemTimers: Record<StatusBarItemId, TimerHandle | null> = {
+      park: null,
+      copy: null,
+      count: null
+    }
+
+    const itemTimerTokens: Record<StatusBarItemId, number> = {
+      park: 0,
+      copy: 0,
+      count: 0
+    }
+
+    const itemRefreshSeq: Record<StatusBarItemId, number> = {
+      park: 0,
+      copy: 0,
+      count: 0
+    }
+
+    function clearItemTimer(id: StatusBarItemId): void {
+      const existing = itemTimers[id]
+      if (existing !== null) {
+        deps.clearTimeout(existing)
+        itemTimers[id] = null
+      }
+      itemTimerTokens[id] += 1
+    }
+
+    function clearOpenCheckTimer(): void {
+      if (openCheckTimer !== null) {
+        deps.clearTimeout(openCheckTimer)
+        openCheckTimer = null
+      }
+      openCheckToken += 1
+    }
+
+    activeCleanup = () => {
+      clearItemTimer('park')
+      clearItemTimer('copy')
+      clearItemTimer('count')
+      clearOpenCheckTimer()
+    }
+
+    function currentLocale(): string {
+      return cachedUiLocale ?? deps.getSystemLocale()
+    }
+
+    function currentMessages() {
+      return getMessages(currentLocale())
+    }
+
+    async function loadUiLocale(): Promise<void> {
+      const seq = ++localeSeq
       try {
-        const raw = await orca.storage.get(STORAGE_KEY_DRAFTS)
+        const raw = await orca.storage.get(STORAGE_KEY_UI_LOCALE)
+        if (disposed || seq !== localeSeq) return
         if (raw === null || raw === undefined) {
-          return null
+          cachedUiLocale = null
+          return
         }
-        const parsed = parseDrafts(raw)
-        if (parsed.status === 'ok') {
-          return parsed.data
-        }
-        return null
+        const parsed = parseUiLocale(raw)
+        cachedUiLocale = parsed.status === 'ok' ? parsed.data.locale : null
       } catch (err) {
-        orca.log(`statusBar storage read failed: code=${extractErrorCode(err, 'read_error')}`)
-        return null
+        if (disposed || seq !== localeSeq) return
+        cachedUiLocale = null
+        orca.log(`uiLocale storage read failed: code=${extractErrorCode(err, 'read_error')}`)
       }
     }
 
-    async function refreshStatusBar(): Promise<void> {
-      if (disposed) return
-      const seq = ++refreshSeq
-      const drafts = await readDraftsSafe()
-      if (disposed || seq !== refreshSeq) return
-
-      const messages = getMessages(deps.getSystemLocale())
-      const count = drafts ? countParked(drafts) : 0
-      const latest = drafts ? getLatestDraft(drafts) : undefined
-
-      const text = messages.statusBarText(count)
-      const tooltip =
-        count > 0 && latest
-          ? messages.tooltipWithDrafts(
-              count,
-              truncatePreview(latest.text, TOOLTIP_PREVIEW_CHARS),
-              openFailed
-            )
-          : messages.tooltipEmpty(openFailed)
-
+    async function readWorkerView(): Promise<ReadWorkerViewResult> {
+      let keys: string[]
+      let rawDrafts: JsonValue | null
       try {
-        await orca.host.call('statusBar.update', {
-          id: STATUS_BAR_ITEM_ID,
-          icon: STATUS_BAR_ICON,
-          text,
-          tooltip
+        ;[keys, rawDrafts] = await Promise.all([
+          orca.storage.keys(),
+          orca.storage.get(STORAGE_KEY_DRAFTS)
+        ])
+      } catch (err) {
+        orca.log(`statusBar storage read failed: code=${extractErrorCode(err, 'read_error')}`)
+        return { status: 'error' }
+      }
+
+      const keySet = new Set(keys)
+      const draftsInput =
+        rawDrafts === null && !keySet.has(STORAGE_KEY_DRAFTS) ? undefined : rawDrafts
+      const parsedDrafts = parseDrafts(draftsInput)
+      if (parsedDrafts.status === 'corrupt') {
+        return { status: 'error' }
+      }
+
+      const inboxKeys = keys.filter(isInboxKey)
+      const settled = await Promise.all(
+        inboxKeys.map(async (key): Promise<InboxEntry | null> => {
+          try {
+            const raw = await orca.storage.get(key)
+            const op = parseInboxOp(raw)
+            return op ? { key, op } : null
+          } catch {
+            // Silently ignore unreadable inbox entries without deleting or throwing.
+            return null
+          }
         })
+      )
+      const entries = settled.filter((entry): entry is InboxEntry => entry !== null)
+      const view = applyInbox(parsedDrafts.data, entries)
+      return { status: 'ok', view, entries }
+    }
+
+    async function updateStatusBar(params: {
+      id: StatusBarItemId
+      icon: StatusBarIcon
+      text: string
+      tone: StatusBarTone
+      tooltip: string
+    }): Promise<void> {
+      if (disposed) return
+      try {
+        await orca.host.call('statusBar.update', params)
       } catch (err) {
         orca.log(`statusBar update failed: code=${extractErrorCode(err, 'update_error')}`)
       }
+    }
+
+    function buildCopyTooltip(view: DraftsData | null, now: number, locale: string): string {
+      const msg = getMessages(locale)
+      const latest = view ? pickLatest(view) : null
+      const latestInfo = latest
+        ? {
+            preview: truncatePreview(latest.text, TOOLTIP_PREVIEW_CHARS),
+            copiedAgo:
+              latest.copiedAt !== undefined
+                ? formatRelativeTime(latest.copiedAt, now, locale)
+                : undefined
+          }
+        : null
+      return msg.statusBar.copyTooltip(latestInfo, lastLines.copy)
+    }
+
+    function buildCountTooltip(view: DraftsData | null, locale: string): string {
+      const msg = getMessages(locale)
+      const count = view ? countParked(view) : 0
+      const latest = view ? pickLatest(view) : null
+      return count > 0 && latest
+        ? msg.statusBar.countTooltipWithDrafts(
+            count,
+            truncatePreview(latest.text, TOOLTIP_PREVIEW_CHARS),
+            openFailed,
+            lastLines.count
+          )
+        : msg.statusBar.countTooltipEmpty(openFailed, lastLines.count)
+    }
+
+    async function refreshStatusBar(options?: {
+      preloadedView?: DraftsData | null
+      items?: readonly StatusBarItemId[]
+    }): Promise<void> {
+      if (disposed) return
+      const targetIds: readonly StatusBarItemId[] = options?.items ?? ['park', 'copy', 'count']
+      const expectedSeq: Partial<Record<StatusBarItemId, number>> = {}
+      for (const id of targetIds) {
+        itemRefreshSeq[id] += 1
+        expectedSeq[id] = itemRefreshSeq[id]
+      }
+
+      let view: DraftsData | null
+      if (options && 'preloadedView' in options) {
+        view = options.preloadedView ?? null
+      } else {
+        const res = await readWorkerView()
+        if (disposed) return
+        view = res.status === 'ok' ? res.view : null
+      }
+      if (disposed) return
+
+      const now = deps.now()
+      const locale = currentLocale()
+      const msg = getMessages(locale)
+      const count = view ? countParked(view) : 0
+
+      for (const id of targetIds) {
+        if (disposed) return
+        if (itemRefreshSeq[id] !== expectedSeq[id]) continue
+        if (itemTimers[id] !== null) continue
+
+        if (id === 'park') {
+          await updateStatusBar({
+            id: 'park',
+            icon: 'download',
+            text: msg.statusBar.parkLabel,
+            tone: 'neutral',
+            tooltip: msg.statusBar.parkTooltip(lastLines.park)
+          })
+        } else if (id === 'copy') {
+          await updateStatusBar({
+            id: 'copy',
+            icon: 'copy',
+            text: msg.statusBar.copyLabel,
+            tone: 'neutral',
+            tooltip: buildCopyTooltip(view, now, locale)
+          })
+        } else if (id === 'count') {
+          await updateStatusBar({
+            id: 'count',
+            icon: 'edit',
+            text: msg.statusBarText(count),
+            tone: 'neutral',
+            tooltip: buildCountTooltip(view, locale)
+          })
+        }
+      }
+    }
+
+    async function showTemporaryResult(
+      id: StatusBarItemId,
+      params: {
+        icon: StatusBarIcon
+        text: string
+        tone: StatusBarTone
+        tooltip: string
+        durationMs: number
+      }
+    ): Promise<void> {
+      if (disposed) return
+      clearItemTimer(id)
+      itemRefreshSeq[id] += 1
+      const token = itemTimerTokens[id]
+
+      itemTimers[id] = deps.setTimeout(() => {
+        if (disposed || itemTimerTokens[id] !== token) return
+        itemTimers[id] = null
+        void refreshStatusBar({ items: [id] })
+      }, params.durationMs)
+
+      await updateStatusBar({
+        id,
+        icon: params.icon,
+        text: params.text,
+        tone: params.tone,
+        tooltip: params.tooltip
+      })
+    }
+
+    function enqueueCommand<T>(task: () => Promise<T>): Promise<T> {
+      const run = commandTail.then(task, task)
+      commandTail = run.then(
+        () => undefined,
+        () => undefined
+      )
+      return run
     }
 
     function copyText(text: string): Promise<{ ok: boolean }> {
@@ -276,6 +555,58 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       })
     }
 
+    function readClipboard(): Promise<ReadClipboardResult> {
+      return new Promise<ReadClipboardResult>((resolve) => {
+        let settled = false
+        const finish = (result: ReadClipboardResult): void => {
+          if (settled) return
+          settled = true
+          resolve(result)
+        }
+
+        const env: Record<string, string | undefined> = {
+          ...deps.getEnv(),
+          LANG: 'en_US.UTF-8',
+          LC_CTYPE: 'UTF-8'
+        }
+
+        try {
+          deps.execFile(
+            PBPASTE_PATH,
+            ['-Prefer', 'txt'],
+            {
+              timeout: PBPASTE_TIMEOUT_MS,
+              maxBuffer: MAX_CLIPBOARD_BYTES,
+              encoding: 'utf8',
+              env
+            },
+            (error, stdout) => {
+              if (error) {
+                if (isMaxBufferError(error)) {
+                  orca.log(`pbpaste failed: maxBuffer (${formatExecError(error)})`)
+                  finish({ status: 'too_large' })
+                } else {
+                  orca.log(`pbpaste failed: ${formatExecError(error)}`)
+                  finish({ status: 'error' })
+                }
+              } else {
+                finish({ status: 'ok', text: typeof stdout === 'string' ? stdout : '' })
+              }
+            }
+          )
+        } catch (err) {
+          const execErr = err as ExecFileError
+          if (isMaxBufferError(execErr)) {
+            orca.log(`pbpaste failed: maxBuffer (${formatExecError(execErr)})`)
+            finish({ status: 'too_large' })
+          } else {
+            orca.log(`pbpaste failed: ${formatExecError(execErr)}`)
+            finish({ status: 'error' })
+          }
+        }
+      })
+    }
+
     function openPanel(): Promise<boolean> {
       const cliPath = resolveOrcaCliPath(deps.getExecPath())
       if (!cliPath) {
@@ -311,6 +642,356 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       })
     }
 
+    function generateWorkerDraftId(
+      view: DraftsData,
+      entries: readonly InboxEntry[],
+      now: number
+    ): string {
+      const existingIds = new Set<string>()
+      for (const item of view.items) existingIds.add(item.id)
+      for (const item of view.deleted) existingIds.add(item.id)
+      for (const entry of entries) existingIds.add(entry.op.id)
+      const ts = Math.trunc(now)
+      while (true) {
+        parkIdSeq += 1
+        const candidate = `w-${ts}-${parkIdSeq}`
+        if (!existingIds.has(candidate)) {
+          return candidate
+        }
+      }
+    }
+
+    async function handleParkClipboard(): Promise<void> {
+      if (disposed) return
+      const readRes = await readWorkerView()
+      if (disposed) return
+
+      if (readRes.status !== 'ok') {
+        const now = deps.now()
+        const msg = currentMessages()
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.saveFailed
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.failed,
+          tone: 'danger',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      const clip = await readClipboard()
+      if (disposed) return
+
+      const now = deps.now()
+      const locale = currentLocale()
+      const msg = getMessages(locale)
+
+      if (clip.status === 'too_large') {
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.tooLarge(formatNumber(MAX_DRAFT_LENGTH))
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.tooLong,
+          tone: 'warning',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      if (clip.status === 'error') {
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.readFailed
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.failed,
+          tone: 'danger',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      const decision = decidePark(readRes.view, clip.text)
+      if (decision.kind === 'no_text') {
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.noText
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.noText,
+          tone: 'warning',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      if (decision.kind === 'too_long') {
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.tooLong(
+            formatNumber(decision.length),
+            formatNumber(decision.max)
+          )
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.tooLong,
+          tone: 'warning',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      if (decision.kind === 'duplicate') {
+        const ago = formatRelativeTime(decision.existing.parkedAt, now, locale)
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.duplicate(ago)
+        )
+        await showTemporaryResult('park', {
+          icon: 'check',
+          text: msg.statusBar.parkResultLabels.duplicate,
+          tone: 'neutral',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_OK
+        })
+        return
+      }
+
+      const id = generateWorkerDraftId(readRes.view, readRes.entries, now)
+      const inboxKey = makeInboxKey(now, id)
+      const parkOp: InboxParkOp = {
+        v: SCHEMA_VERSION,
+        op: 'park',
+        id,
+        text: decision.text,
+        at: now
+      }
+
+      try {
+        await orca.storage.set(inboxKey, parkOp as unknown as JsonValue)
+      } catch (err) {
+        orca.log(
+          `parkClipboard storage write failed: code=${extractErrorCode(err, 'write_error')} (len=${decision.text.length})`
+        )
+        if (disposed) return
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.saveFailed
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.failed,
+          tone: 'danger',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      if (disposed) return
+      const updatedView = applyInbox(readRes.view, [{ key: inboxKey, op: parkOp }])
+      lastLines.park = msg.statusBar.lastLine(
+        formatClockTime(now),
+        msg.statusBar.parkLast.parked(truncatePreview(decision.text, COPY_PREVIEW_CHARS))
+      )
+      await showTemporaryResult('park', {
+        icon: 'check',
+        text: msg.statusBar.parkResultLabels.parked,
+        tone: 'success',
+        tooltip: msg.statusBar.parkTooltip(lastLines.park),
+        durationMs: RESULT_MS_OK
+      })
+      await refreshStatusBar({ preloadedView: updatedView, items: ['copy', 'count'] })
+    }
+
+    async function handleCopyLatest(): Promise<void> {
+      if (disposed) return
+      const readRes = await readWorkerView()
+      if (disposed) return
+
+      if (readRes.status !== 'ok') {
+        const now = deps.now()
+        const locale = currentLocale()
+        const msg = getMessages(locale)
+        lastLines.copy = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.copyLast.failed
+        )
+        await showTemporaryResult('copy', {
+          icon: 'warning',
+          text: msg.statusBar.copyResultLabels.failed,
+          tone: 'danger',
+          tooltip: buildCopyTooltip(null, now, locale),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      const latest = pickLatest(readRes.view)
+      if (!latest) {
+        const now = deps.now()
+        const locale = currentLocale()
+        const msg = getMessages(locale)
+        lastLines.copy = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.copyLast.noDrafts
+        )
+        await showTemporaryResult('copy', {
+          icon: 'info',
+          text: msg.statusBar.copyResultLabels.noDrafts,
+          tone: 'neutral',
+          tooltip: buildCopyTooltip(readRes.view, now, locale),
+          durationMs: RESULT_MS_OK
+        })
+        return
+      }
+
+      const copyRes = await copyText(getCopyText(latest))
+      if (disposed) return
+
+      const now = deps.now()
+      const locale = currentLocale()
+      const msg = getMessages(locale)
+
+      if (!copyRes.ok) {
+        lastLines.copy = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.copyLast.failed
+        )
+        await showTemporaryResult('copy', {
+          icon: 'warning',
+          text: msg.statusBar.copyResultLabels.failed,
+          tone: 'danger',
+          tooltip: buildCopyTooltip(readRes.view, now, locale),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
+      const existingKeys = new Set(readRes.entries.map((entry) => entry.key))
+      copiedKeySeq += 1
+      let copiedKey = makeInboxKey(now, `${latest.id}-c${copiedKeySeq}`)
+      while (existingKeys.has(copiedKey)) {
+        copiedKeySeq += 1
+        copiedKey = makeInboxKey(now, `${latest.id}-c${copiedKeySeq}`)
+      }
+
+      const copiedOp: InboxCopiedOp = {
+        v: SCHEMA_VERSION,
+        op: 'copied',
+        id: latest.id,
+        text: latest.text,
+        at: now
+      }
+
+      let updatedView = readRes.view
+      try {
+        await orca.storage.set(copiedKey, copiedOp as unknown as JsonValue)
+        updatedView = applyInbox(readRes.view, [{ key: copiedKey, op: copiedOp }])
+
+        const staleCopiedKeys = readRes.entries
+          .filter(
+            (entry) =>
+              entry.op.op === 'copied' && entry.op.id === latest.id && entry.key !== copiedKey
+          )
+          .map((entry) => entry.key)
+
+        for (const oldKey of staleCopiedKeys) {
+          if (disposed) break
+          try {
+            await orca.storage.delete(oldKey)
+          } catch {
+            // Panel may have already merged and deleted this key.
+          }
+        }
+      } catch (err) {
+        orca.log(`copied_mark_failed: code=${extractErrorCode(err, 'write_error')}`)
+      }
+
+      if (disposed) return
+      lastLines.copy = msg.statusBar.lastLine(
+        formatClockTime(now),
+        msg.statusBar.copyLast.copied(truncatePreview(latest.text, COPY_PREVIEW_CHARS))
+      )
+      await showTemporaryResult('copy', {
+        icon: 'check',
+        text: msg.statusBar.copyResultLabels.copied,
+        tone: 'success',
+        tooltip: buildCopyTooltip(updatedView, now, locale),
+        durationMs: RESULT_MS_OK
+      })
+    }
+
+    async function handleOpen(): Promise<void> {
+      if (disposed) return
+      const seqAtStart = lastShownVisibleSeq
+      clearOpenCheckTimer()
+
+      const ok = await openPanel()
+      if (disposed) return
+
+      if (!ok) {
+        openFailed = true
+        clearItemTimer('count')
+        await refreshStatusBar({ items: ['count'] })
+        return
+      }
+
+      openFailed = false
+      try {
+        orca.panels.post('ping', {})
+      } catch (err) {
+        orca.log(`ondeck.open ping failed: code=${extractErrorCode(err, 'post_error')}`)
+      }
+
+      if (lastShownVisibleSeq > seqAtStart) {
+        lastLines.count = undefined
+        clearItemTimer('count')
+        await refreshStatusBar({ items: ['count'] })
+        return
+      }
+
+      await refreshStatusBar({ items: ['count'] })
+
+      const token = ++openCheckToken
+      openCheckTimer = deps.setTimeout(() => {
+        if (disposed || openCheckToken !== token) return
+        openCheckTimer = null
+        void (async () => {
+          const readRes = await readWorkerView()
+          if (disposed || openCheckToken !== token) return
+          const view = readRes.status === 'ok' ? readRes.view : null
+          const now = deps.now()
+          const locale = currentLocale()
+          const msg = getMessages(locale)
+          lastLines.count = msg.statusBar.lastLine(
+            formatClockTime(now),
+            msg.statusBar.countOpenMissedLast
+          )
+          await showTemporaryResult('count', {
+            icon: 'info',
+            text: msg.statusBar.countOpenMissedLabel,
+            tone: 'warning',
+            tooltip: buildCountTooltip(view, locale),
+            durationMs: OPEN_MISS_MS
+          })
+        })()
+      }, PANEL_SHOWN_WAIT_MS)
+    }
+
     disposables.push(
       orca.panels.handle('copy', async (input) => {
         if (!input || typeof input.text !== 'string') {
@@ -322,22 +1003,61 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     )
 
     disposables.push(
-      orca.commands.register(COMMAND_OPEN, async () => {
-        const ok = await openPanel()
-        openFailed = !ok
-        await refreshStatusBar()
-        return undefined
+      orca.panels.handle('shown', async (input) => {
+        if (input && input.visible === true) {
+          lastShownVisibleSeq += 1
+          if (openCheckTimer !== null) {
+            clearOpenCheckTimer()
+            lastLines.count = undefined
+            clearItemTimer('count')
+            void refreshStatusBar({ items: ['count'] })
+          }
+        }
+        return { ok: true }
       })
     )
 
     disposables.push(
+      orca.commands.register(COMMAND_OPEN, () =>
+        enqueueCommand(async () => {
+          await handleOpen()
+          return undefined
+        })
+      )
+    )
+
+    disposables.push(
+      orca.commands.register(COMMAND_PARK_CLIPBOARD, () =>
+        enqueueCommand(async () => {
+          await handleParkClipboard()
+          return undefined
+        })
+      )
+    )
+
+    disposables.push(
+      orca.commands.register(COMMAND_COPY_LATEST, () =>
+        enqueueCommand(async () => {
+          await handleCopyLatest()
+          return undefined
+        })
+      )
+    )
+
+    disposables.push(
       orca.storage.onDidChange((change) => {
-        if (!change || change.key === STORAGE_KEY_DRAFTS) {
+        if (disposed) return
+        if (!change || change.key === STORAGE_KEY_UI_LOCALE) {
+          void loadUiLocale().then(() => refreshStatusBar())
+          return
+        }
+        if (change.key === STORAGE_KEY_DRAFTS || isInboxKey(change.key)) {
           void refreshStatusBar()
         }
       })
     )
 
+    await loadUiLocale()
     await refreshStatusBar()
   }
 
