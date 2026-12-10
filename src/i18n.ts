@@ -1,3 +1,5 @@
+import { fitStatusBarTooltip, type StatusBarTooltipSegment } from './model'
+
 export type Locale = 'zh' | 'en'
 
 export type DraftActionKey =
@@ -48,6 +50,27 @@ export interface StatusBarMessages {
     readonly copyImageFailed: string
   }
   readonly countOpenMissedLast: string
+  readonly shortHints: {
+    readonly park: string
+    readonly copy: string
+    readonly countGroupRoom: string
+    readonly countFallback: string
+  }
+  readonly parkTooltipSegments: (lastLine?: string) => StatusBarTooltipSegment[]
+  readonly copyTooltipSegments: (
+    latest?: { preview: string; copiedAgo?: string; imageCount?: number } | null,
+    lastLine?: string
+  ) => StatusBarTooltipSegment[]
+  readonly countTooltipWithDraftsSegments: (
+    n: number,
+    latestPreview: string,
+    fallback?: boolean,
+    lastLine?: string
+  ) => StatusBarTooltipSegment[]
+  readonly countTooltipEmptySegments: (
+    fallback?: boolean,
+    lastLine?: string
+  ) => StatusBarTooltipSegment[]
   readonly parkTooltip: (lastLine?: string) => string
   readonly copyTooltip: (
     latest?: { preview: string; copiedAgo?: string; imageCount?: number } | null,
@@ -153,11 +176,174 @@ function formatStatusBarText(n: number): string {
   return n > 0 ? `${n} on deck` : ''
 }
 
-function appendOptionalLine(lines: string[], lastLine?: string): string {
-  if (lastLine !== undefined && lastLine.length > 0) {
-    lines.push(lastLine)
+function hasNonEmptyText(value?: string): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+const ZH_STATUS_BAR_SHORT_HINTS = {
+  park: '先 ⌘A ⌘X 剪切，再点这里',
+  copy: '复制后点回输入框，再按 ⌘V',
+  countGroupRoom: '群聊房间里打不开，用左边两个按钮',
+  countFallback: '在右侧栏点 ✎ 标签打开 On Deck'
+} as const
+
+const EN_STATUS_BAR_SHORT_HINTS = {
+  park: 'Cut with ⌘A ⌘X, then click',
+  copy: 'Click the chat box, then ⌘V',
+  countGroupRoom: 'Group rooms: use Park or Copy',
+  countFallback: 'Click the ✎ tab in the right sidebar to open On Deck'
+} as const
+
+function buildZhParkTooltipSegments(lastLine?: string): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [
+    { text: '停放剪贴板里的文字', priority: 1 },
+    { text: ZH_STATUS_BAR_SHORT_HINTS.park, priority: 4 }
+  ]
+  if (hasNonEmptyText(lastLine)) {
+    segments.push({ text: lastLine, priority: 2 })
   }
-  return lines.join('\n')
+  return segments
+}
+
+function buildZhCopyTooltipSegments(
+  latest?: { preview: string; copiedAgo?: string; imageCount?: number } | null,
+  lastLine?: string
+): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [{ text: '复制最新一条', priority: 1 }]
+  if (latest) {
+    const parts = [`「${latest.preview}」`]
+    if (latest.copiedAgo) {
+      parts.push(`· 已复制过 ${latest.copiedAgo}`)
+    }
+    if (latest.imageCount && latest.imageCount > 0) {
+      parts.push(`· 图片 ${latest.imageCount} 张`)
+    }
+    segments.push({ text: parts.join(' '), priority: 3 })
+    if (hasNonEmptyText(lastLine)) {
+      segments.push({ text: lastLine, priority: 2 })
+    } else {
+      segments.push({ text: ZH_STATUS_BAR_SHORT_HINTS.copy, priority: 4 })
+    }
+  } else {
+    segments.push({ text: '还没有停放的草稿', priority: 3 })
+    if (hasNonEmptyText(lastLine)) {
+      segments.push({ text: lastLine, priority: 2 })
+    }
+  }
+  return segments
+}
+
+function buildZhCountTooltipWithDraftsSegments(
+  n: number,
+  latestPreview: string,
+  fallback = false,
+  lastLine?: string
+): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [
+    { text: `${n} 条草稿停放中`, priority: 1 },
+    { text: `最新：${latestPreview}`, priority: 3 }
+  ]
+  if (hasNonEmptyText(lastLine)) {
+    segments.push({ text: lastLine, priority: 2 })
+  } else {
+    segments.push({
+      text: fallback ? ZH_STATUS_BAR_SHORT_HINTS.countFallback : ZH_STATUS_BAR_SHORT_HINTS.countGroupRoom,
+      priority: 4
+    })
+  }
+  return segments
+}
+
+function buildZhCountTooltipEmptySegments(
+  fallback = false,
+  lastLine?: string
+): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [{ text: 'On Deck · 还没有停放的草稿', priority: 1 }]
+  if (hasNonEmptyText(lastLine)) {
+    segments.push({ text: lastLine, priority: 2 })
+  } else {
+    segments.push({
+      text: fallback ? ZH_STATUS_BAR_SHORT_HINTS.countFallback : ZH_STATUS_BAR_SHORT_HINTS.countGroupRoom,
+      priority: 4
+    })
+  }
+  return segments
+}
+
+function buildEnParkTooltipSegments(lastLine?: string): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [
+    { text: 'Park text from clipboard', priority: 1 },
+    { text: EN_STATUS_BAR_SHORT_HINTS.park, priority: 4 }
+  ]
+  if (hasNonEmptyText(lastLine)) {
+    segments.push({ text: lastLine, priority: 2 })
+  }
+  return segments
+}
+
+function buildEnCopyTooltipSegments(
+  latest?: { preview: string; copiedAgo?: string; imageCount?: number } | null,
+  lastLine?: string
+): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [{ text: 'Copy latest draft', priority: 1 }]
+  if (latest) {
+    const parts = [`"${latest.preview}"`]
+    if (latest.copiedAgo) {
+      parts.push(`· Copied ${latest.copiedAgo}`)
+    }
+    if (latest.imageCount && latest.imageCount > 0) {
+      parts.push(`· ${latest.imageCount} ${latest.imageCount === 1 ? 'image' : 'images'}`)
+    }
+    segments.push({ text: parts.join(' '), priority: 3 })
+    if (hasNonEmptyText(lastLine)) {
+      segments.push({ text: lastLine, priority: 2 })
+    } else {
+      segments.push({ text: EN_STATUS_BAR_SHORT_HINTS.copy, priority: 4 })
+    }
+  } else {
+    segments.push({ text: 'No parked drafts yet', priority: 3 })
+    if (hasNonEmptyText(lastLine)) {
+      segments.push({ text: lastLine, priority: 2 })
+    }
+  }
+  return segments
+}
+
+function buildEnCountTooltipWithDraftsSegments(
+  n: number,
+  latestPreview: string,
+  fallback = false,
+  lastLine?: string
+): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [
+    { text: `${n} ${n === 1 ? 'draft' : 'drafts'} parked`, priority: 1 },
+    { text: `Latest: ${latestPreview}`, priority: 3 }
+  ]
+  if (hasNonEmptyText(lastLine)) {
+    segments.push({ text: lastLine, priority: 2 })
+  } else {
+    segments.push({
+      text: fallback ? EN_STATUS_BAR_SHORT_HINTS.countFallback : EN_STATUS_BAR_SHORT_HINTS.countGroupRoom,
+      priority: 4
+    })
+  }
+  return segments
+}
+
+function buildEnCountTooltipEmptySegments(
+  fallback = false,
+  lastLine?: string
+): StatusBarTooltipSegment[] {
+  const segments: StatusBarTooltipSegment[] = [{ text: 'On Deck · No parked drafts yet', priority: 1 }]
+  if (hasNonEmptyText(lastLine)) {
+    segments.push({ text: lastLine, priority: 2 })
+  } else {
+    segments.push({
+      text: fallback ? EN_STATUS_BAR_SHORT_HINTS.countFallback : EN_STATUS_BAR_SHORT_HINTS.countGroupRoom,
+      priority: 4
+    })
+  }
+  return segments
 }
 
 const ZH_MESSAGES: Messages = {
@@ -280,7 +466,7 @@ const ZH_MESSAGES: Messages = {
     parkLast: {
       parked: (preview) => `已停放「${preview}」。点回输入框继续打字`,
       parkedImage: (w, h, sizeLabel) =>
-        `已停放一张图片（${w}×${h} · ${sizeLabel}）。点回输入框继续打字`,
+        `已停放一张图片（${w}×${h}，${sizeLabel}）。点回输入框继续打字`,
       duplicate: (ago) => `这段已经在 On Deck 里了（${ago}停放），没有重复添加`,
       noText: '剪贴板里没有文字（空的，或是图片、文件），没有停放',
       tooLong: (formattedLength, formattedMax) =>
@@ -304,53 +490,18 @@ const ZH_MESSAGES: Messages = {
         '没能把图片放进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，另存为文件'
     },
     countOpenMissedLast: '没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点',
-    parkTooltip: (lastLine) =>
-      appendOptionalLine(
-        [
-          '停放剪贴板里的文字',
-          '先在输入框里剪切（⌘A 再 ⌘X），再点这里',
-          '不会清空剪贴板；点完再点回输入框'
-        ],
-        lastLine
-      ),
-    copyTooltip: (latest, lastLine) => {
-      let secondLine = '还没有停放的草稿'
-      if (latest) {
-        const parts = [`「${latest.preview}」`]
-        if (latest.copiedAgo) {
-          parts.push(`· 已复制过 ${latest.copiedAgo}`)
-        }
-        if (latest.imageCount && latest.imageCount > 0) {
-          parts.push(`· 图片 ${latest.imageCount} 张`)
-        }
-        secondLine = parts.join(' ')
-      }
-      return appendOptionalLine(
-        ['复制最新一条', secondLine, '复制后先点回输入框，再按 ⌘V'],
-        lastLine
-      )
-    },
+    shortHints: ZH_STATUS_BAR_SHORT_HINTS,
+    parkTooltipSegments: buildZhParkTooltipSegments,
+    copyTooltipSegments: buildZhCopyTooltipSegments,
+    countTooltipWithDraftsSegments: buildZhCountTooltipWithDraftsSegments,
+    countTooltipEmptySegments: buildZhCountTooltipEmptySegments,
+    parkTooltip: (lastLine) => fitStatusBarTooltip(buildZhParkTooltipSegments(lastLine)),
+    copyTooltip: (latest, lastLine) =>
+      fitStatusBarTooltip(buildZhCopyTooltipSegments(latest, lastLine)),
     countTooltipWithDrafts: (n, latestPreview, fallback = false, lastLine) =>
-      appendOptionalLine(
-        [
-          `${n} 条草稿停放中`,
-          `最新：${latestPreview}`,
-          fallback ? '在右侧栏点 ✎ 标签打开 On Deck' : '点击打开 On Deck',
-          '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；',
-          '复制、停放用左边两个按钮'
-        ],
-        lastLine
-      ),
+      fitStatusBarTooltip(buildZhCountTooltipWithDraftsSegments(n, latestPreview, fallback, lastLine)),
     countTooltipEmpty: (fallback = false, lastLine) =>
-      appendOptionalLine(
-        [
-          'On Deck · 还没有停放的草稿',
-          fallback ? '在右侧栏点 ✎ 标签打开 On Deck' : '点击打开 On Deck',
-          '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；',
-          '复制、停放用左边两个按钮'
-        ],
-        lastLine
-      )
+      fitStatusBarTooltip(buildZhCountTooltipEmptySegments(fallback, lastLine))
   }
 }
 
@@ -485,7 +636,7 @@ const EN_MESSAGES: Messages = {
     parkLast: {
       parked: (preview) => `Parked "${preview}". Click back into your input box to keep typing`,
       parkedImage: (w, h, sizeLabel) =>
-        `Parked an image (${w}×${h} · ${sizeLabel}). Click back into your input box to keep typing`,
+        `Parked an image (${w}×${h}, ${sizeLabel}). Click back into your input box to keep typing`,
       duplicate: (ago) => `Already in On Deck (parked ${ago}); not added again`,
       noText: 'No text in clipboard (empty, image, or file); nothing parked',
       tooLong: (formattedLength, formattedMax) =>
@@ -511,53 +662,18 @@ const EN_MESSAGES: Messages = {
     },
     countOpenMissedLast:
       'Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat',
-    parkTooltip: (lastLine) =>
-      appendOptionalLine(
-        [
-          'Park text from clipboard',
-          'Cut in your input box first (⌘A then ⌘X), then click here',
-          'Clipboard is kept intact; click back into your input box afterward'
-        ],
-        lastLine
-      ),
-    copyTooltip: (latest, lastLine) => {
-      let secondLine = 'No parked drafts yet'
-      if (latest) {
-        const parts = [`"${latest.preview}"`]
-        if (latest.copiedAgo) {
-          parts.push(`· Copied ${latest.copiedAgo}`)
-        }
-        if (latest.imageCount && latest.imageCount > 0) {
-          parts.push(`· ${latest.imageCount} ${latest.imageCount === 1 ? 'image' : 'images'}`)
-        }
-        secondLine = parts.join(' ')
-      }
-      return appendOptionalLine(
-        ['Copy latest draft', secondLine, 'Click back into your input box, then press ⌘V'],
-        lastLine
-      )
-    },
+    shortHints: EN_STATUS_BAR_SHORT_HINTS,
+    parkTooltipSegments: buildEnParkTooltipSegments,
+    copyTooltipSegments: buildEnCopyTooltipSegments,
+    countTooltipWithDraftsSegments: buildEnCountTooltipWithDraftsSegments,
+    countTooltipEmptySegments: buildEnCountTooltipEmptySegments,
+    parkTooltip: (lastLine) => fitStatusBarTooltip(buildEnParkTooltipSegments(lastLine)),
+    copyTooltip: (latest, lastLine) =>
+      fitStatusBarTooltip(buildEnCopyTooltipSegments(latest, lastLine)),
     countTooltipWithDrafts: (n, latestPreview, fallback = false, lastLine) =>
-      appendOptionalLine(
-        [
-          `${n} ${n === 1 ? 'draft' : 'drafts'} parked`,
-          `Latest: ${latestPreview}`,
-          fallback ? 'Click the ✎ tab in the right sidebar to open On Deck' : 'Click to open On Deck',
-          'Cannot open in group rooms: click in a workspace or 1:1 bot chat;',
-          'use the two buttons on the left to copy or park'
-        ],
-        lastLine
-      ),
+      fitStatusBarTooltip(buildEnCountTooltipWithDraftsSegments(n, latestPreview, fallback, lastLine)),
     countTooltipEmpty: (fallback = false, lastLine) =>
-      appendOptionalLine(
-        [
-          'On Deck · No parked drafts yet',
-          fallback ? 'Click the ✎ tab in the right sidebar to open On Deck' : 'Click to open On Deck',
-          'Cannot open in group rooms: click in a workspace or 1:1 bot chat;',
-          'use the two buttons on the left to copy or park'
-        ],
-        lastLine
-      )
+      fitStatusBarTooltip(buildEnCountTooltipEmptySegments(fallback, lastLine))
   }
 }
 

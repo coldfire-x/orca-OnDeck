@@ -1,6 +1,32 @@
 import { assert, describe, test } from 'orca/testing'
 import { formatClockTime, formatRelativeTime, getMessages, resolveLocale } from './i18n'
-import { COPY_PREVIEW_CHARS, TOOLTIP_PREVIEW_CHARS, truncatePreview } from './model'
+import {
+  COPY_PREVIEW_CHARS,
+  MAX_DRAFT_LENGTH,
+  STATUS_BAR_TEXT_MAX_LENGTH,
+  STATUS_BAR_TOOLTIP_MAX_LENGTH,
+  TOOLTIP_PREVIEW_CHARS,
+  fitStatusBarUpdate,
+  formatNumber,
+  getDraftPreviewLabel,
+  truncatePreview
+} from './model'
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true
+      }
+      i += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
 
 describe('On Deck i18n (zh-CN & en)', () => {
   test('resolveLocale picks zh for zh* locales and en otherwise', () => {
@@ -263,14 +289,13 @@ describe('On Deck i18n (zh-CN & en)', () => {
       failed: '复制失败'
     })
 
-    // Park base tooltip + all 7 "上次" lines
+    // Park base tooltip + all "上次" segments (one-line ' · ' layout, park keeps short hint + Last)
+    assert.equal(sb.shortHints.park, '先 ⌘A ⌘X 剪切，再点这里')
+    assert.equal(sb.shortHints.copy, '复制后点回输入框，再按 ⌘V')
+    assert.equal(sb.shortHints.countGroupRoom, '群聊房间里打不开，用左边两个按钮')
     assert.equal(
       sb.parkTooltip(),
-      [
-        '停放剪贴板里的文字',
-        '先在输入框里剪切（⌘A 再 ⌘X），再点这里',
-        '不会清空剪贴板；点完再点回输入框'
-      ].join('\n')
+      '停放剪贴板里的文字 · 先 ⌘A ⌘X 剪切，再点这里'
     )
     assert.equal(
       sb.lastLine('14:02', sb.parkLast.parked('把 better-notes 的 RE…')),
@@ -302,34 +327,36 @@ describe('On Deck i18n (zh-CN & en)', () => {
     )
     assert.equal(
       sb.parkTooltip(sb.lastLine('14:02', sb.parkLast.parked('测试…'))),
-      [
-        '停放剪贴板里的文字',
-        '先在输入框里剪切（⌘A 再 ⌘X），再点这里',
-        '不会清空剪贴板；点完再点回输入框',
-        '上次 14:02：已停放「测试…」。点回输入框继续打字'
-      ].join('\n')
+      '停放剪贴板里的文字 · 先 ⌘A ⌘X 剪切，再点这里 · 上次 14:02：已停放「测试…」。点回输入框继续打字'
     )
 
-    // Copy base tooltips + all 3 "上次" lines
+    // Copy base tooltips + all "上次" segments (Last replaces short hint; empty has no short hint)
     assert.equal(
       sb.copyTooltip({ preview: '顺便看一下 hello-orca 示例里 sto…', copiedAgo: '9 分钟前' }),
-      [
-        '复制最新一条',
-        '「顺便看一下 hello-orca 示例里 sto…」 · 已复制过 9 分钟前',
-        '复制后先点回输入框，再按 ⌘V'
-      ].join('\n')
+      '复制最新一条 · 「顺便看一下 hello-orca 示例里 sto…」 · 已复制过 9 分钟前 · 复制后点回输入框，再按 ⌘V'
     )
     assert.equal(
       sb.copyTooltip({ preview: '还没复制过的草稿' }),
-      ['复制最新一条', '「还没复制过的草稿」', '复制后先点回输入框，再按 ⌘V'].join('\n')
+      '复制最新一条 · 「还没复制过的草稿」 · 复制后点回输入框，再按 ⌘V'
     )
     assert.equal(
       sb.copyTooltip(null),
-      ['复制最新一条', '还没有停放的草稿', '复制后先点回输入框，再按 ⌘V'].join('\n')
+      '复制最新一条 · 还没有停放的草稿'
     )
     assert.equal(
       sb.lastLine('14:05', sb.copyLast.copied('顺便看一下 hello-orca…')),
       '上次 14:05：已复制「顺便看一下 hello-orca…」。先点回输入框，再按 ⌘V'
+    )
+    assert.equal(
+      sb.copyTooltip(
+        { preview: '顺便看一下 hello-orca 示例里 sto…', copiedAgo: '9 分钟前' },
+        sb.lastLine('14:05', sb.copyLast.copied('顺便看一下 hello-orca…'))
+      ),
+      '复制最新一条 · 「顺便看一下 hello-orca 示例里 sto…」 · 已复制过 9 分钟前 · 上次 14:05：已复制「顺便看一下 hello-orca…」。先点回输入框，再按 ⌘V'
+    )
+    assert.equal(
+      sb.copyTooltip(null, sb.lastLine('14:05', sb.copyLast.noDrafts)),
+      '复制最新一条 · 还没有停放的草稿 · 上次 14:05：还没有停放的草稿，没有复制'
     )
     assert.equal(sb.copyLast.noDrafts, '还没有停放的草稿，没有复制')
     assert.equal(
@@ -337,26 +364,14 @@ describe('On Deck i18n (zh-CN & en)', () => {
       '没能写进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，在面板里手动复制'
     )
 
-    // Count tooltip (with drafts / empty / fallback / open-missed)
+    // Count tooltip (with drafts / empty / fallback / open-missed; Last replaces group-room hint)
     assert.equal(
       sb.countTooltipWithDrafts(3, '最新预览…', false),
-      [
-        '3 条草稿停放中',
-        '最新：最新预览…',
-        '点击打开 On Deck',
-        '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；',
-        '复制、停放用左边两个按钮'
-      ].join('\n')
+      '3 条草稿停放中 · 最新：最新预览… · 群聊房间里打不开，用左边两个按钮'
     )
     assert.equal(
       sb.countTooltipWithDrafts(3, '最新预览…', true),
-      [
-        '3 条草稿停放中',
-        '最新：最新预览…',
-        '在右侧栏点 ✎ 标签打开 On Deck',
-        '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；',
-        '复制、停放用左边两个按钮'
-      ].join('\n')
+      '3 条草稿停放中 · 最新：最新预览… · 在右侧栏点 ✎ 标签打开 On Deck'
     )
     const missedLine = sb.lastLine('14:10', sb.countOpenMissedLast)
     assert.equal(
@@ -364,14 +379,16 @@ describe('On Deck i18n (zh-CN & en)', () => {
       '上次 14:10：没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点'
     )
     assert.equal(
+      sb.countTooltipWithDrafts(3, '最新预览…', false, missedLine),
+      '3 条草稿停放中 · 最新：最新预览… · 上次 14:10：没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点'
+    )
+    assert.equal(
+      sb.countTooltipEmpty(false),
+      'On Deck · 还没有停放的草稿 · 群聊房间里打不开，用左边两个按钮'
+    )
+    assert.equal(
       sb.countTooltipEmpty(false, missedLine),
-      [
-        'On Deck · 还没有停放的草稿',
-        '点击打开 On Deck',
-        '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；',
-        '复制、停放用左边两个按钮',
-        '上次 14:10：没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点'
-      ].join('\n')
+      'On Deck · 还没有停放的草稿 · 上次 14:10：没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点'
     )
   })
 
@@ -398,16 +415,29 @@ describe('On Deck i18n (zh-CN & en)', () => {
       failed: 'Copy failed'
     })
 
-    assert.ok(sb.parkTooltip().includes('Park text from clipboard'))
+    assert.equal(sb.shortHints.park, 'Cut with ⌘A ⌘X, then click')
+    assert.equal(sb.shortHints.copy, 'Click the chat box, then ⌘V')
+    assert.equal(sb.shortHints.countGroupRoom, 'Group rooms: use Park or Copy')
+    assert.ok(sb.shortHints.park.length <= 30)
+    assert.ok(sb.shortHints.copy.length <= 30)
+    assert.ok(sb.shortHints.countGroupRoom.length <= 30)
+
+    assert.equal(sb.parkTooltip(), 'Park text from clipboard · Cut with ⌘A ⌘X, then click')
     assert.ok(sb.parkLast.duplicate('5m ago').includes('On Deck'))
     assert.ok(sb.parkLast.tooLong('12,000', '5,000').includes('12,000'))
     assert.ok(sb.parkLast.tooLarge('5,000').includes('1 MB'))
     assert.ok(sb.parkLast.readFailed.length > 0)
     assert.ok(sb.parkLast.saveFailed.length > 0)
 
-    assert.ok(sb.copyTooltip({ preview: 'hello', copiedAgo: '3m ago' }).includes('"hello" · Copied 3m ago'))
-    assert.ok(sb.copyTooltip({ preview: 'hello' }).includes('"hello"'))
-    assert.ok(sb.copyTooltip(null).includes('No parked drafts yet'))
+    assert.equal(
+      sb.copyTooltip({ preview: 'hello', copiedAgo: '3m ago' }),
+      'Copy latest draft · "hello" · Copied 3m ago · Click the chat box, then ⌘V'
+    )
+    assert.equal(
+      sb.copyTooltip({ preview: 'hello' }),
+      'Copy latest draft · "hello" · Click the chat box, then ⌘V'
+    )
+    assert.equal(sb.copyTooltip(null), 'Copy latest draft · No parked drafts yet')
     assert.ok(sb.lastLine('14:05', sb.copyLast.copied('hello')).startsWith('Last 14:05: Copied "hello"'))
     assert.ok(sb.copyLast.noDrafts.length > 0)
     assert.ok(sb.copyLast.failed.includes('On Deck'))
@@ -418,14 +448,19 @@ describe('On Deck i18n (zh-CN & en)', () => {
       false,
       sb.lastLine('14:10', sb.countOpenMissedLast)
     )
-    assert.ok(countTip.includes('1 draft parked'))
-    assert.ok(countTip.includes('Click to open On Deck'))
-    assert.ok(countTip.includes('group rooms'))
-    assert.ok(countTip.includes('Last 14:10: Panel did not open.'))
+    assert.equal(
+      countTip,
+      '1 draft parked · Latest: hello · Last 14:10: Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat'
+    )
+    assert.equal(countTip.includes(sb.shortHints.countGroupRoom), false)
 
+    const emptyNormalTip = sb.countTooltipEmpty(false)
+    assert.equal(emptyNormalTip, 'On Deck · No parked drafts yet · Group rooms: use Park or Copy')
     const emptyTip = sb.countTooltipEmpty(true)
-    assert.ok(emptyTip.includes('On Deck · No parked drafts yet'))
-    assert.ok(emptyTip.includes('Click the ✎ tab in the right sidebar to open On Deck'))
+    assert.equal(
+      emptyTip,
+      'On Deck · No parked drafts yet · Click the ✎ tab in the right sidebar to open On Deck'
+    )
   })
 
   test('v0.3 zh-CN panel & status bar V5 copy matches 22 V5 §2-§7 verbatim', () => {
@@ -500,7 +535,7 @@ describe('On Deck i18n (zh-CN & en)', () => {
     assert.ok(sb.parkResultLabels.imageTooBig.length <= sb.parkLabel.length)
     assert.equal(
       sb.parkLast.parkedImage(1280, 720, '0.8 MB'),
-      '已停放一张图片（1280×720 · 0.8 MB）。点回输入框继续打字'
+      '已停放一张图片（1280×720，0.8 MB）。点回输入框继续打字'
     )
     assert.equal(
       sb.parkLast.imageTooBig('12.1 MB'),
@@ -583,7 +618,7 @@ describe('On Deck i18n (zh-CN & en)', () => {
 
     assert.equal(sb.parkResultLabels.imageTooBig, 'Image too big')
     assert.ok(sb.parkResultLabels.imageTooBig.length <= sb.parkLabel.length)
-    assert.ok(sb.parkLast.parkedImage(1280, 720, '0.8 MB').includes('1280×720 · 0.8 MB'))
+    assert.ok(sb.parkLast.parkedImage(1280, 720, '0.8 MB').includes('1280×720, 0.8 MB'))
     assert.ok(sb.parkLast.imageTooBig('12.1 MB').includes('12.1 MB'))
     assert.ok(sb.parkLast.imagesFull.includes('300 MB'))
     assert.ok(sb.parkLast.budgetFull.includes('On Deck'))
@@ -596,5 +631,237 @@ describe('On Deck i18n (zh-CN & en)', () => {
         '"hello" · Copied 3m ago · 2 images'
       )
     )
+  })
+
+  test('X1 exhaustive matrix: 2 locales × 3 items × all states × worst-case previews × with/without Last satisfy <=256, <=64, single-line, no lone surrogates, and exact layout rules', () => {
+    const worstEmoji24 = truncatePreview('😀'.repeat(30), TOOLTIP_PREVIEW_CHARS) // 24 * 2 + 1 = 49 UTF-16 units
+    const worstZwj24 = truncatePreview('👩‍💻'.repeat(30), TOOLTIP_PREVIEW_CHARS) // 24 * 5 + 1 = 121 UTF-16 units
+    const worstCjk14 = truncatePreview('汉字测试预览内容超长草稿样本再来几个字', COPY_PREVIEW_CHARS)
+    const worstEmoji14 = truncatePreview('😀'.repeat(20), COPY_PREVIEW_CHARS)
+    const worstZwj14 = truncatePreview('👩‍💻'.repeat(20), COPY_PREVIEW_CHARS)
+
+    const previewSamples = [
+      { label: 'emoji24', preview: worstEmoji24, copiedAgoZh: '59 分钟前', copiedAgoEn: '59m ago', imageCount: 4 },
+      { label: 'zwj24', preview: worstZwj24, copiedAgoZh: '23 小时前', copiedAgoEn: '23h ago', imageCount: 4 },
+      { label: 'cjk14', preview: worstCjk14, copiedAgoZh: '刚刚', copiedAgoEn: 'just now', imageCount: 0 },
+      { label: 'imageOnly', preview: '', copiedAgoZh: undefined, copiedAgoEn: undefined, imageCount: 4 }
+    ]
+
+    let checkedCount = 0
+
+    for (const locale of ['zh-CN', 'en-US'] as const) {
+      const m = getMessages(locale)
+      const sb = m.statusBar
+      const isZh = m.locale === 'zh'
+      const time = '23:59'
+      const maxFmt = formatNumber(MAX_DRAFT_LENGTH)
+
+      // All possible Last details across park, copy, count
+      const parkLastDetails = [
+        sb.parkLast.parked(worstCjk14),
+        sb.parkLast.parked(worstEmoji14),
+        sb.parkLast.parked(worstZwj14),
+        sb.parkLast.parkedImage(3840, 2160, '9.9 MB'),
+        sb.parkLast.duplicate(isZh ? '365 天前' : '365d ago'),
+        sb.parkLast.noText,
+        sb.parkLast.tooLong(formatNumber(999_999), maxFmt),
+        sb.parkLast.tooLarge(maxFmt),
+        sb.parkLast.imageTooBig('123.4 MB'),
+        sb.parkLast.imagesFull,
+        sb.parkLast.budgetFull,
+        sb.parkLast.readFailed,
+        sb.parkLast.saveFailed
+      ]
+
+      const copyLastDetails = [
+        sb.copyLast.copied(worstCjk14),
+        sb.copyLast.copied(worstEmoji14),
+        sb.copyLast.copied(worstZwj14),
+        sb.copyLast.copiedTextWithImages(worstEmoji14, 4),
+        sb.copyLast.copiedTextWithImages(worstZwj14, 4),
+        sb.copyLast.copiedImage,
+        sb.copyLast.noDrafts,
+        sb.copyLast.failed,
+        sb.copyLast.copyImageFailed
+      ]
+
+      const countLastDetails = [sb.countOpenMissedLast]
+
+      // Rule: "Last …" segments must NEVER themselves contain " · "
+      for (const detail of [...parkLastDetails, ...copyLastDetails, ...countLastDetails]) {
+        const line = sb.lastLine(time, detail)
+        assert.equal(
+          line.includes(' · '),
+          false,
+          `${locale} Last segment must not contain " · ": ${line}`
+        )
+        assert.equal(/[\r\n]/.test(line), false, `${locale} Last segment must not contain newlines`)
+      }
+
+      // 1) Park item: normal + all result labels × (without Last, every parkLast)
+      const parkTexts = [sb.parkLabel, ...Object.values(sb.parkResultLabels)]
+      for (const text of parkTexts) {
+        const lastVariants: Array<string | undefined> = [
+          undefined,
+          ...parkLastDetails.map((d) => sb.lastLine(time, d))
+        ]
+        for (const lastLine of lastVariants) {
+          const segments = sb.parkTooltipSegments(lastLine)
+          assert.ok(segments.length <= 3, `${locale} park must have <= 3 segments`)
+          const fitted = fitStatusBarUpdate({
+            id: 'park',
+            icon: 'download',
+            text,
+            tone: 'neutral',
+            tooltipSegments: segments
+          })
+          checkedCount += 1
+          assert.ok(fitted.text.length <= STATUS_BAR_TEXT_MAX_LENGTH)
+          assert.ok(fitted.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LENGTH, `${locale} park tooltip > 256: len=${fitted.tooltip.length}`)
+          assert.equal(/[\r\n]/.test(fitted.tooltip), false, `${locale} park tooltip contains newline`)
+          assert.equal(hasLoneSurrogate(fitted.tooltip), false)
+          assert.equal(hasLoneSurrogate(fitted.text), false)
+          // Park keeps BOTH short hint AND Last (when total fits within 256)
+          if (lastLine !== undefined) {
+            const fullLen = segments.map((s) => s.text).join(' · ').length
+            if (fullLen <= STATUS_BAR_TOOLTIP_MAX_LENGTH) {
+              assert.equal(fitted.tooltip.includes(sb.shortHints.park), true)
+              assert.equal(fitted.tooltip.includes(lastLine), true)
+            }
+          } else {
+            assert.equal(fitted.tooltip.includes(sb.shortHints.park), true)
+          }
+        }
+      }
+
+      // 2) Copy item: normal + all result labels × (empty + worst-case previews) × (without Last, every copyLast)
+      const copyTexts = [sb.copyLabel, ...Object.values(sb.copyResultLabels)]
+      const copyLatestVariants = [
+        null,
+        ...previewSamples.map((p) => ({
+          preview: p.preview.length > 0 ? p.preview : m.imageOnlyPreview,
+          copiedAgo: isZh ? p.copiedAgoZh : p.copiedAgoEn,
+          imageCount: p.imageCount
+        }))
+      ]
+      for (const text of copyTexts) {
+        for (const latest of copyLatestVariants) {
+          const lastVariants: Array<string | undefined> = [
+            undefined,
+            ...copyLastDetails.map((d) => sb.lastLine(time, d))
+          ]
+          for (const lastLine of lastVariants) {
+            const segments = sb.copyTooltipSegments(latest, lastLine)
+            assert.ok(segments.length <= 3, `${locale} copy must have <= 3 segments`)
+            const fitted = fitStatusBarUpdate({
+              id: 'copy',
+              icon: 'copy',
+              text,
+              tone: 'neutral',
+              tooltipSegments: segments
+            })
+            checkedCount += 1
+            assert.ok(fitted.text.length <= STATUS_BAR_TEXT_MAX_LENGTH)
+            assert.ok(fitted.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LENGTH, `${locale} copy tooltip > 256: len=${fitted.tooltip.length}`)
+            assert.equal(/[\r\n]/.test(fitted.tooltip), false, `${locale} copy tooltip contains newline`)
+            assert.equal(hasLoneSurrogate(fitted.tooltip), false)
+            assert.equal(hasLoneSurrogate(fitted.text), false)
+            if (latest === null) {
+              // Empty copy has NO short hint
+              assert.equal(fitted.tooltip.includes(sb.shortHints.copy), false)
+            } else if (lastLine !== undefined) {
+              // Copy with Last replaces short hint
+              assert.equal(fitted.tooltip.includes(sb.shortHints.copy), false)
+            } else {
+              // Copy with drafts and no Last includes short hint (unless dropped for > 256)
+              const fullLen = segments.map((s) => s.text).join(' · ').length
+              if (fullLen <= STATUS_BAR_TOOLTIP_MAX_LENGTH) {
+                assert.equal(fitted.tooltip.includes(sb.shortHints.copy), true)
+              }
+            }
+          }
+        }
+      }
+
+      // 3) Count (pencil) item: empty + with drafts (1, 9999) × fallback false/true × worst-case previews × with/without Last
+      const countTexts = [m.statusBarText(0), m.statusBarText(1), m.statusBarText(9999), sb.countOpenMissedLabel]
+      for (const text of countTexts) {
+        for (const fallback of [false, true]) {
+          const lastVariants: Array<string | undefined> = [
+            undefined,
+            sb.lastLine(time, sb.countOpenMissedLast)
+          ]
+          for (const lastLine of lastVariants) {
+            // Empty pencil
+            const emptySegs = sb.countTooltipEmptySegments(fallback, lastLine)
+            assert.ok(emptySegs.length <= 3)
+            const emptyFitted = fitStatusBarUpdate({
+              id: 'count',
+              icon: 'edit',
+              text,
+              tone: 'neutral',
+              tooltipSegments: emptySegs
+            })
+            checkedCount += 1
+            assert.ok(emptyFitted.text.length <= STATUS_BAR_TEXT_MAX_LENGTH)
+            assert.ok(emptyFitted.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LENGTH)
+            assert.equal(/[\r\n]/.test(emptyFitted.tooltip), false)
+            assert.equal(hasLoneSurrogate(emptyFitted.tooltip), false)
+            if (lastLine !== undefined) {
+              assert.equal(emptyFitted.tooltip.includes(sb.shortHints.countGroupRoom), false)
+              assert.equal(emptyFitted.tooltip.includes(lastLine), true)
+            } else if (!fallback) {
+              assert.equal(emptyFitted.tooltip.includes(sb.shortHints.countGroupRoom), true)
+            }
+
+            // Non-empty pencil across all worst-case previews
+            for (const p of previewSamples) {
+              const draftPreview = getDraftPreviewLabel(
+                {
+                  text: p.preview.length > 0 ? (p.label === 'zwj24' ? '👩‍💻'.repeat(30) : p.label === 'emoji24' ? '😀'.repeat(30) : p.preview) : '',
+                  images: p.imageCount > 0
+                    ? Array.from({ length: p.imageCount }, (_, idx) => ({
+                        id: String(idx).repeat(32),
+                        mime: 'image/png' as const,
+                        bytes: 1024,
+                        w: 100,
+                        h: 100,
+                        sha256: String(idx).repeat(64)
+                      }))
+                    : undefined
+                },
+                locale,
+                TOOLTIP_PREVIEW_CHARS
+              )
+              for (const n of [1, 9999]) {
+                const segs = sb.countTooltipWithDraftsSegments(n, draftPreview, fallback, lastLine)
+                assert.ok(segs.length <= 3)
+                const fitted = fitStatusBarUpdate({
+                  id: 'count',
+                  icon: 'edit',
+                  text,
+                  tone: 'neutral',
+                  tooltipSegments: segs
+                })
+                checkedCount += 1
+                assert.ok(fitted.text.length <= STATUS_BAR_TEXT_MAX_LENGTH)
+                assert.ok(
+                  fitted.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LENGTH,
+                  `${locale} count tooltip > 256 (n=${n}, ${p.label}, fallback=${fallback}, hasLast=${Boolean(lastLine)}): len=${fitted.tooltip.length}`
+                )
+                assert.equal(/[\r\n]/.test(fitted.tooltip), false)
+                assert.equal(hasLoneSurrogate(fitted.tooltip), false)
+                assert.equal(hasLoneSurrogate(fitted.text), false)
+                if (lastLine !== undefined) {
+                  assert.equal(fitted.tooltip.includes(sb.shortHints.countGroupRoom), false)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    assert.ok(checkedCount >= 600, `expected exhaustive matrix to check >= 600 combinations, got ${checkedCount}`)
   })
 })

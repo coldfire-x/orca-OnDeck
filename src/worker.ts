@@ -31,6 +31,8 @@ import {
   decidePark,
   decideParkImages,
   fitDraftsBudget,
+  fitStatusBarTitleOnlyUpdate,
+  fitStatusBarUpdate,
   formatImageSize,
   formatNumber,
   getCopyText,
@@ -48,7 +50,9 @@ import {
   type DraftsData,
   type InboxCopiedOp,
   type InboxEntry,
-  type InboxParkOp
+  type InboxParkOp,
+  type StatusBarTone,
+  type StatusBarTooltipSegment
 } from './model'
 import {
   createImageStore,
@@ -98,7 +102,6 @@ export const COMMAND_COPY_LATEST = 'ondeck.copyLatest'
 
 type StatusBarItemId = 'park' | 'copy' | 'count'
 type StatusBarIcon = 'download' | 'copy' | 'edit' | 'check' | 'info' | 'warning'
-type StatusBarTone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 
 export type TimerHandle = unknown
 
@@ -258,6 +261,22 @@ function extractErrorCode(error: unknown, fallback: string): string {
     }
   }
   return fallback
+}
+
+function isInvalidParamsError(error: unknown): boolean {
+  if (extractErrorCode(error, '') === 'invalid_params') {
+    return true
+  }
+  if (typeof error === 'object' && error !== null && 'message' in error) {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string' && message.includes('invalid_params')) {
+      return true
+    }
+  }
+  if (typeof error === 'string' && error.includes('invalid_params')) {
+    return true
+  }
+  return false
 }
 
 export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInstance {
@@ -565,17 +584,42 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       icon: StatusBarIcon
       text: string
       tone: StatusBarTone
-      tooltip: string
+      tooltipSegments: readonly StatusBarTooltipSegment[]
     }): Promise<void> {
       if (disposed) return
+      const payload = fitStatusBarUpdate(params)
       try {
-        await orca.host.call('statusBar.update', params)
+        await orca.host.call('statusBar.update', payload)
       } catch (err) {
-        orca.log(`statusBar update failed: code=${extractErrorCode(err, 'update_error')}`)
+        const code = extractErrorCode(err, isInvalidParamsError(err) ? 'invalid_params' : 'update_error')
+        if (!isInvalidParamsError(err)) {
+          orca.log(`statusBar update failed: id=${params.id} code=${code}`)
+          return
+        }
+
+        // Clear lastLines for this item so a bad/stale Last segment can never freeze updates.
+        lastLines[params.id] = undefined
+        orca.log(`statusBar update failed: id=${params.id} code=${code} retrying_title_only`)
+        if (disposed) return
+
+        const fallbackPayload = fitStatusBarTitleOnlyUpdate(params)
+        try {
+          await orca.host.call('statusBar.update', fallbackPayload)
+        } catch (retryErr) {
+          const retryCode = extractErrorCode(
+            retryErr,
+            isInvalidParamsError(retryErr) ? 'invalid_params' : 'update_error'
+          )
+          orca.log(`statusBar update retry failed: id=${params.id} code=${retryCode}`)
+        }
       }
     }
 
-    function buildCopyTooltip(view: DraftsData | null, now: number, locale: string): string {
+    function buildCopyTooltipSegments(
+      view: DraftsData | null,
+      now: number,
+      locale: string
+    ): StatusBarTooltipSegment[] {
       const msg = getMessages(locale)
       const latest = view ? pickLatest(view) : null
       const latestInfo = latest
@@ -595,21 +639,24 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             }
           })()
         : null
-      return msg.statusBar.copyTooltip(latestInfo, lastLines.copy)
+      return msg.statusBar.copyTooltipSegments(latestInfo, lastLines.copy)
     }
 
-    function buildCountTooltip(view: DraftsData | null, locale: string): string {
+    function buildCountTooltipSegments(
+      view: DraftsData | null,
+      locale: string
+    ): StatusBarTooltipSegment[] {
       const msg = getMessages(locale)
       const count = view ? countParked(view) : 0
       const latest = view ? pickLatest(view) : null
       return count > 0 && latest
-        ? msg.statusBar.countTooltipWithDrafts(
+        ? msg.statusBar.countTooltipWithDraftsSegments(
             count,
             getDraftPreviewLabel(latest, locale, TOOLTIP_PREVIEW_CHARS),
             openFailed,
             lastLines.count
           )
-        : msg.statusBar.countTooltipEmpty(openFailed, lastLines.count)
+        : msg.statusBar.countTooltipEmptySegments(openFailed, lastLines.count)
     }
 
     async function refreshStatusBar(options?: {
@@ -650,7 +697,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'download',
             text: msg.statusBar.parkLabel,
             tone: 'neutral',
-            tooltip: msg.statusBar.parkTooltip(lastLines.park)
+            tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park)
           })
         } else if (id === 'copy') {
           await updateStatusBar({
@@ -658,7 +705,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'copy',
             text: msg.statusBar.copyLabel,
             tone: 'neutral',
-            tooltip: buildCopyTooltip(view, now, locale)
+            tooltipSegments: buildCopyTooltipSegments(view, now, locale)
           })
         } else if (id === 'count') {
           await updateStatusBar({
@@ -666,7 +713,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'edit',
             text: msg.statusBarText(count),
             tone: 'neutral',
-            tooltip: buildCountTooltip(view, locale)
+            tooltipSegments: buildCountTooltipSegments(view, locale)
           })
         }
       }
@@ -678,7 +725,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         icon: StatusBarIcon
         text: string
         tone: StatusBarTone
-        tooltip: string
+        tooltipSegments: readonly StatusBarTooltipSegment[]
         durationMs: number
       }
     ): Promise<void> {
@@ -698,7 +745,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         icon: params.icon,
         text: params.text,
         tone: params.tone,
-        tooltip: params.tooltip
+        tooltipSegments: params.tooltipSegments
       })
     }
 
@@ -1026,7 +1073,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.failed,
           tone: 'danger',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1049,7 +1096,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.failed,
           tone: 'danger',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1073,7 +1120,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.failed,
           tone: 'danger',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1096,7 +1143,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'warning',
             text: msg.statusBar.parkResultLabels.failed,
             tone: 'danger',
-            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
             durationMs: RESULT_MS_WARN
           })
           return
@@ -1131,7 +1178,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
               icon: 'warning',
               text: msg.statusBar.parkResultLabels.imageTooBig,
               tone: 'warning',
-              tooltip: msg.statusBar.parkTooltip(lastLines.park),
+              tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
               durationMs: RESULT_MS_WARN
             })
             return
@@ -1146,7 +1193,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
               icon: 'warning',
               text: msg.statusBar.parkResultLabels.imageTooBig,
               tone: 'warning',
-              tooltip: msg.statusBar.parkTooltip(lastLines.park),
+              tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
               durationMs: RESULT_MS_WARN
             })
             return
@@ -1161,7 +1208,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'warning',
             text: msg.statusBar.parkResultLabels.failed,
             tone: 'danger',
-            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
             durationMs: RESULT_MS_WARN
           })
           return
@@ -1179,7 +1226,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'check',
             text: msg.statusBar.parkResultLabels.duplicate,
             tone: 'neutral',
-            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
             durationMs: RESULT_MS_OK
           })
           return
@@ -1211,7 +1258,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'warning',
             text: msg.statusBar.parkResultLabels.failed,
             tone: 'danger',
-            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
             durationMs: RESULT_MS_WARN
           })
           return
@@ -1233,7 +1280,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'warning',
             text: msg.statusBar.parkResultLabels.failed,
             tone: 'danger',
-            tooltip: msg.statusBar.parkTooltip(lastLines.park),
+            tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
             durationMs: RESULT_MS_WARN
           })
           return
@@ -1253,7 +1300,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'check',
           text: msg.statusBar.parkResultLabels.parked,
           tone: 'success',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_OK
         })
         await refreshStatusBar({ preloadedView: updatedView, items: ['copy', 'count'] })
@@ -1279,7 +1326,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.tooLong,
           tone: 'warning',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1294,7 +1341,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.failed,
           tone: 'danger',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1310,7 +1357,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.noText,
           tone: 'warning',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1328,7 +1375,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.tooLong,
           tone: 'warning',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1344,7 +1391,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'check',
           text: msg.statusBar.parkResultLabels.duplicate,
           tone: 'neutral',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_OK
         })
         return
@@ -1374,7 +1421,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.failed,
           tone: 'danger',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1395,7 +1442,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.parkResultLabels.failed,
           tone: 'danger',
-          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1411,7 +1458,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         icon: 'check',
         text: msg.statusBar.parkResultLabels.parked,
         tone: 'success',
-        tooltip: msg.statusBar.parkTooltip(lastLines.park),
+        tooltipSegments: msg.statusBar.parkTooltipSegments(lastLines.park),
         durationMs: RESULT_MS_OK
       })
       await refreshStatusBar({ preloadedView: updatedView, items: ['copy', 'count'] })
@@ -1482,7 +1529,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.copyResultLabels.failed,
           tone: 'danger',
-          tooltip: buildCopyTooltip(null, now, locale),
+          tooltipSegments: buildCopyTooltipSegments(null, now, locale),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1501,7 +1548,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'info',
           text: msg.statusBar.copyResultLabels.noDrafts,
           tone: 'neutral',
-          tooltip: buildCopyTooltip(readRes.view, now, locale),
+          tooltipSegments: buildCopyTooltipSegments(readRes.view, now, locale),
           durationMs: RESULT_MS_OK
         })
         return
@@ -1526,7 +1573,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'warning',
             text: msg.statusBar.copyResultLabels.failed,
             tone: 'danger',
-            tooltip: buildCopyTooltip(readRes.view, now, locale),
+            tooltipSegments: buildCopyTooltipSegments(readRes.view, now, locale),
             durationMs: RESULT_MS_WARN
           })
           return
@@ -1542,7 +1589,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'check',
           text: msg.statusBar.copyResultLabels.copied,
           tone: 'success',
-          tooltip: buildCopyTooltip(updatedView, now, locale),
+          tooltipSegments: buildCopyTooltipSegments(updatedView, now, locale),
           durationMs: RESULT_MS_OK
         })
         return
@@ -1564,7 +1611,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           icon: 'warning',
           text: msg.statusBar.copyResultLabels.failed,
           tone: 'danger',
-          tooltip: buildCopyTooltip(readRes.view, now, locale),
+          tooltipSegments: buildCopyTooltipSegments(readRes.view, now, locale),
           durationMs: RESULT_MS_WARN
         })
         return
@@ -1586,7 +1633,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         icon: 'check',
         text: msg.statusBar.copyResultLabels.copied,
         tone: 'success',
-        tooltip: buildCopyTooltip(updatedView, now, locale),
+        tooltipSegments: buildCopyTooltipSegments(updatedView, now, locale),
         durationMs: RESULT_MS_OK
       })
     }
@@ -1641,7 +1688,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             icon: 'info',
             text: msg.statusBar.countOpenMissedLabel,
             tone: 'warning',
-            tooltip: buildCountTooltip(view, locale),
+            tooltipSegments: buildCountTooltipSegments(view, locale),
             durationMs: OPEN_MISS_MS
           })
         })()

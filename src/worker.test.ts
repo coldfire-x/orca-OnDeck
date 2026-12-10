@@ -14,11 +14,12 @@ import {
   beforeEach,
   describe,
   hostError,
-  mockHost,
+  mockHost as rawMockHost,
   mount,
   mountWorker,
   test,
   type MockHost,
+  type MockHostOptions,
   type MockHostRefusal
 } from 'orca/testing'
 import manifest from '../orca-plugin.json' with { type: 'json' }
@@ -60,6 +61,10 @@ import {
   PANEL_SHOWN_WAIT_MS,
   RESULT_MS_OK,
   RESULT_MS_WARN,
+  STATUS_BAR_TEXT_MAX_LENGTH,
+  STATUS_BAR_TOOLTIP_MAX_LENGTH,
+  STATUS_BAR_VALID_ICON_SET,
+  STATUS_BAR_VALID_TONE_SET,
   isInboxKey,
   isValidDraftImage,
   parseInboxOp,
@@ -123,6 +128,85 @@ function createWorker(overrides?: Partial<WorkerDeps>) {
     imagesDir: overrides?.imagesDir ?? currentTestImagesDir,
     ...overrides
   })
+}
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1)
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        return true
+      }
+      i += 1
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
+
+function validateStatusBarUpdateParams(params: unknown): void {
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) {
+    throw hostError('invalid_params', 'statusBar.update params must be an object')
+  }
+  const rec = params as Record<string, unknown>
+  if (typeof rec.id !== 'string' || rec.id.length === 0) {
+    throw hostError('invalid_params', 'statusBar.update id must be a non-empty string')
+  }
+  if (rec.text !== undefined) {
+    if (typeof rec.text !== 'string' || rec.text.length > STATUS_BAR_TEXT_MAX_LENGTH) {
+      throw hostError(
+        'invalid_params',
+        `statusBar.update text exceeds ${STATUS_BAR_TEXT_MAX_LENGTH} chars`
+      )
+    }
+  }
+  if (rec.tooltip !== undefined) {
+    if (typeof rec.tooltip !== 'string' || rec.tooltip.length > STATUS_BAR_TOOLTIP_MAX_LENGTH) {
+      throw hostError(
+        'invalid_params',
+        `statusBar.update tooltip exceeds ${STATUS_BAR_TOOLTIP_MAX_LENGTH} chars`
+      )
+    }
+  }
+  if (rec.icon !== undefined) {
+    if (typeof rec.icon !== 'string' || !STATUS_BAR_VALID_ICON_SET.has(rec.icon)) {
+      throw hostError('invalid_params', `statusBar.update invalid icon: ${String(rec.icon)}`)
+    }
+  }
+  if (rec.tone !== undefined) {
+    if (typeof rec.tone !== 'string' || !STATUS_BAR_VALID_TONE_SET.has(rec.tone)) {
+      throw hostError('invalid_params', `statusBar.update invalid tone: ${String(rec.tone)}`)
+    }
+  }
+}
+
+function mockHost(options?: MockHostOptions): MockHost {
+  const customStatusBarResult = options?.results?.['statusBar.update']
+  const statusBarHandler = (params: unknown) => {
+    validateStatusBarUpdateParams(params)
+    if (typeof customStatusBarResult === 'function') {
+      return (customStatusBarResult as (p: unknown) => unknown)(params)
+    }
+    if (customStatusBarResult !== undefined) {
+      return customStatusBarResult
+    }
+    return { ok: true }
+  }
+  return rawMockHost({
+    ...options,
+    results: {
+      ...(options?.results ?? {}),
+      'statusBar.update': statusBarHandler
+    }
+  })
+}
+
+function lastTooltipSegment(tooltip?: string): string {
+  assert.equal(typeof tooltip, 'string', 'expected status bar tooltip string')
+  assert.equal(/[\r\n]/.test(tooltip!), false, `tooltip must be single-line: ${JSON.stringify(tooltip)}`)
+  return tooltip!.split(' · ').at(-1) ?? ''
 }
 
 const ZH_UI_LOCALE: JsonValue = { v: 1, locale: 'zh-CN' }
@@ -443,10 +527,8 @@ function getInboxEntriesFromStorage(host: MockHost): Array<{ key: string; op: In
   return result
 }
 
-const ZH_GROUP_LINES =
-  '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；\n复制、停放用左边两个按钮'
-const EN_GROUP_LINES =
-  'Cannot open in group rooms: click in a workspace or 1:1 bot chat;\nuse the two buttons on the left to copy or park'
+const ZH_GROUP_HINT = '群聊房间里打不开，用左边两个按钮'
+const EN_GROUP_HINT = 'Group rooms: use Park or Copy'
 
 describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   test('W-01: copy invokes /usr/bin/pbcopy with empty args, no shell, 3s timeout, exact UTF-8 stdin, returns { ok: true }', async () => {
@@ -677,7 +759,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '',
       tone: 'neutral',
-      tooltip: `On Deck · 还没有停放的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `On Deck · 还没有停放的草稿 · ${ZH_GROUP_HINT}`
     })
     allWorkerAudits.push({
       name: 'W-05:empty',
@@ -745,7 +827,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '3 on deck',
       tone: 'neutral',
-      tooltip: `3 条草稿停放中\n最新：检查 skills 目录的 链接以后把 2612…\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `3 条草稿停放中 · 最新：检查 skills 目录的 链接以后把 2612… · ${ZH_GROUP_HINT}`
     })
     assert.deepEqual(getLatestStatusBarById(hostThree, 'copy'), {
       id: 'copy',
@@ -753,7 +835,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       text: '复制最新',
       tone: 'neutral',
       tooltip:
-        '复制最新一条\n「检查 skills 目录的 链接以后把 2612…」 · 已复制过 9 分钟前\n复制后先点回输入框，再按 ⌘V'
+        '复制最新一条 · 「检查 skills 目录的 链接以后把 2612…」 · 已复制过 9 分钟前 · 复制后点回输入框，再按 ⌘V'
     })
     allWorkerAudits.push({
       name: 'W-05:three',
@@ -784,7 +866,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '',
       tone: 'neutral',
-      tooltip: `On Deck · 还没有停放的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `On Deck · 还没有停放的草稿 · ${ZH_GROUP_HINT}`
     })
     assert.deepEqual(hostCorrupt.data().storage, {
       uiLocale: ZH_UI_LOCALE,
@@ -824,7 +906,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '',
       tone: 'neutral',
-      tooltip: `On Deck · No parked drafts yet\nClick to open On Deck\n${EN_GROUP_LINES}`
+      tooltip: `On Deck · No parked drafts yet · ${EN_GROUP_HINT}`
     })
     allWorkerAudits.push({
       name: 'W-05:read-error',
@@ -889,7 +971,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '1 on deck',
       tone: 'neutral',
-      tooltip: `1 条草稿停放中\n最新：第一条停放草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `1 条草稿停放中 · 最新：第一条停放草稿 · ${ZH_GROUP_HINT}`
     })
 
     await panel.press({ type: 'Button', text: 'write-2' })
@@ -903,7 +985,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '2 on deck',
       tone: 'neutral',
-      tooltip: `2 条草稿停放中\n最新：第二条更新的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `2 条草稿停放中 · 最新：第二条更新的草稿 · ${ZH_GROUP_HINT}`
     })
 
     const countBeforeClear = getStatusBarUpdatesById(host, 'count').length
@@ -920,7 +1002,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '',
       tone: 'neutral',
-      tooltip: `On Deck · 还没有停放的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `On Deck · 还没有停放的草稿 · ${ZH_GROUP_HINT}`
     })
 
     allWorkerAudits.push({
@@ -982,7 +1064,8 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     const latest = getLatestStatusBarById(host, 'count')
     assert.equal(latest.text, '1 on deck')
     assert.equal(latest.tone, 'neutral')
-    assert.equal(latest.tooltip?.includes('点击打开 On Deck'), true)
+    assert.equal(latest.tooltip?.includes(ZH_GROUP_HINT), true)
+    assert.equal(latest.tooltip?.includes('在右侧栏点 ✎ 标签打开 On Deck'), false)
 
     allWorkerAudits.push({
       name: 'W-07:applications',
@@ -1078,7 +1161,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         icon: 'edit',
         text: '1 on deck',
         tone: 'neutral',
-        tooltip: `1 条草稿停放中\n最新：退路提示验证\n在右侧栏点 ✎ 标签打开 On Deck\n${ZH_GROUP_LINES}`
+        tooltip: '1 条草稿停放中 · 最新：退路提示验证 · 在右侧栏点 ✎ 标签打开 On Deck'
       })
 
       allWorkerAudits.push({
@@ -1117,7 +1200,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     assert.equal(double.calls.length, 1)
     assert.equal(
       getLatestStatusBarById(host, 'count').tooltip,
-      `On Deck · 还没有停放的草稿\n在右侧栏点 ✎ 标签打开 On Deck\n${ZH_GROUP_LINES}`
+      'On Deck · 还没有停放的草稿 · 在右侧栏点 ✎ 标签打开 On Deck'
     )
 
     await worker.command(COMMAND_OPEN)
@@ -1126,7 +1209,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     assert.equal(double.calls.length, 2)
     assert.equal(
       getLatestStatusBarById(host, 'count').tooltip,
-      `On Deck · 还没有停放的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      `On Deck · 还没有停放的草稿 · ${ZH_GROUP_HINT}`
     )
 
     allWorkerAudits.push({
@@ -1176,12 +1259,12 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         icon: 'edit',
         text: '2 on deck',
         tone: 'neutral',
-        tooltip: `2 条草稿停放中\n最新：Check latest PR diff\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+        tooltip: `2 条草稿停放中 · 最新：Check latest PR diff · ${ZH_GROUP_HINT}`
       })
       await workerZh.command(COMMAND_OPEN)
       assert.equal(
         getLatestStatusBarById(hostZh, 'count').tooltip,
-        `2 条草稿停放中\n最新：Check latest PR diff\n在右侧栏点 ✎ 标签打开 On Deck\n${ZH_GROUP_LINES}`
+        '2 条草稿停放中 · 最新：Check latest PR diff · 在右侧栏点 ✎ 标签打开 On Deck'
       )
       allWorkerAudits.push({
         name: 'W-10:zh-CN',
@@ -1208,12 +1291,12 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         icon: 'edit',
         text: '2 on deck',
         tone: 'neutral',
-        tooltip: `2 drafts parked\nLatest: Check latest PR diff\nClick to open On Deck\n${EN_GROUP_LINES}`
+        tooltip: `2 drafts parked · Latest: Check latest PR diff · ${EN_GROUP_HINT}`
       })
       await workerEn.command(COMMAND_OPEN)
       assert.equal(
         getLatestStatusBarById(hostEn, 'count').tooltip,
-        `2 drafts parked\nLatest: Check latest PR diff\nClick the ✎ tab in the right sidebar to open On Deck\n${EN_GROUP_LINES}`
+        '2 drafts parked · Latest: Check latest PR diff · Click the ✎ tab in the right sidebar to open On Deck'
       )
       allWorkerAudits.push({
         name: 'W-10:en-fallback',
@@ -1238,7 +1321,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         icon: 'edit',
         text: '',
         tone: 'neutral',
-        tooltip: `On Deck · No parked drafts yet\nClick to open On Deck\n${EN_GROUP_LINES}`
+        tooltip: `On Deck · No parked drafts yet · ${EN_GROUP_HINT}`
       })
       allWorkerAudits.push({
         name: 'W-10:en-empty',
@@ -1316,7 +1399,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
 
 describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
   test('W2-01: manifest declares park, copy, count statusBarItems in order & 3 commands; activate updates all 3 items', async () => {
-    assert.equal(manifest.version, '0.3.0')
+    assert.equal(manifest.version, '0.3.1')
     assert.deepEqual(manifest.capabilities, [{ kind: 'storage:own' }])
     assert.equal(manifest.contributes.statusBarItems.length, 3)
     assert.ok(manifest.contributes.statusBarItems.length <= 8)
@@ -1363,22 +1446,21 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       icon: 'download',
       text: '停放剪贴板',
       tone: 'neutral',
-      tooltip:
-        '停放剪贴板里的文字\n先在输入框里剪切（⌘A 再 ⌘X），再点这里\n不会清空剪贴板；点完再点回输入框'
+      tooltip: '停放剪贴板里的文字 · 先 ⌘A ⌘X 剪切，再点这里'
     })
     assert.deepEqual(initialUpdates[1], {
       id: 'copy',
       icon: 'copy',
       text: '复制最新',
       tone: 'neutral',
-      tooltip: '复制最新一条\n还没有停放的草稿\n复制后先点回输入框，再按 ⌘V'
+      tooltip: '复制最新一条 · 还没有停放的草稿'
     })
     assert.deepEqual(initialUpdates[2], {
       id: 'count',
       icon: 'edit',
       text: '',
       tone: 'neutral',
-      tooltip: `On Deck · 还没有停放的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `On Deck · 还没有停放的草稿 · ${ZH_GROUP_HINT}`
     })
 
     allWorkerAudits.push({
@@ -1451,7 +1533,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(parkItem.text, '已停放')
     assert.equal(parkItem.tone, 'success')
     assert.equal(
-      parkItem.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(parkItem.tooltip),
       '上次 14:02：已停放「中文 😀 第二行」。点回输入框继续打字'
     )
 
@@ -1510,7 +1592,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '没有文字')
       assert.equal(parkItem.tone, 'warning')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         '上次 14:05：剪贴板里没有文字（空的，或是图片、文件），没有停放'
       )
 
@@ -1551,7 +1633,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(parkItem.icon, 'warning')
     assert.equal(parkItem.text, '太长了')
     assert.equal(parkItem.tone, 'warning')
-    const lastLine = parkItem.tooltip?.split('\n').at(-1) ?? ''
+    const lastLine = lastTooltipSegment(parkItem.tooltip)
     assert.equal(lastLine.includes('12,000'), true)
     assert.equal(lastLine.includes('5,000'), true)
     assert.equal(lastLine.includes('剪贴板没动'), true)
@@ -1607,7 +1689,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(parkMax.text, '太长了')
     assert.equal(parkMax.tone, 'warning')
     assert.equal(
-      parkMax.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(parkMax.tooltip),
       '上次 14:09：剪贴板超过 1 MB，草稿最多 5,000 字；没有停放，剪贴板没动'
     )
     assert.equal(workerMax.logs.length, 1)
@@ -1663,7 +1745,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '停放失败')
       assert.equal(parkItem.tone, 'danger')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         '上次 14:10：没读到剪贴板。剪贴板里的文字还在，可以再点一次'
       )
       assert.equal(worker.logs.length, 1)
@@ -1726,7 +1808,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(park1.text, '已停放过')
     assert.equal(park1.tone, 'neutral')
     assert.equal(
-      park1.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(park1.tooltip),
       '上次 14:15：这段已经在 On Deck 里了（9 分钟前停放），没有重复添加'
     )
 
@@ -1774,7 +1856,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(park2.text, '已停放过')
     assert.equal(park2.tone, 'neutral')
     assert.equal(
-      park2.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(park2.tooltip),
       '上次 14:15：这段已经在 On Deck 里了（2 分钟前停放），没有重复添加'
     )
 
@@ -1896,7 +1978,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(failedPark.text, '停放失败')
     assert.equal(failedPark.tone, 'danger')
     assert.equal(
-      failedPark.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(failedPark.tooltip),
       '上次 14:18：没存上。剪贴板里的文字还在，可以再点一次'
     )
     assert.equal(worker.logs.join('\n').includes(secretText), false)
@@ -1985,7 +2067,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(copyItem1.text, '已复制')
     assert.equal(copyItem1.tone, 'success')
     assert.equal(
-      copyItem1.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(copyItem1.tooltip),
       '上次 14:20：已复制「最新未合并草稿 第二行 🚀」。先点回输入框，再按 ⌘V'
     )
 
@@ -2053,9 +2135,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(copyItem.icon, 'info')
     assert.equal(copyItem.text, '没有草稿')
     assert.equal(copyItem.tone, 'neutral')
-    const lines = copyItem.tooltip?.split('\n') ?? []
-    assert.equal(lines[1], '还没有停放的草稿')
-    assert.equal(lines.at(-1), '上次 14:22：还没有停放的草稿，没有复制')
+    const segments = copyItem.tooltip?.split(' · ') ?? []
+    assert.equal(segments[1], '还没有停放的草稿')
+    assert.equal(lastTooltipSegment(copyItem.tooltip), '上次 14:22：还没有停放的草稿，没有复制')
 
     allWorkerAudits.push({
       name: 'W2-09',
@@ -2162,7 +2244,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(copyItem.icon, 'warning')
       assert.equal(copyItem.text, '复制失败')
       assert.equal(copyItem.tone, 'danger')
-      assert.equal(copyItem.tooltip?.split('\n').at(-1), expectedLast)
+      assert.equal(lastTooltipSegment(copyItem.tooltip), expectedLast)
 
       allWorkerAudits.push({
         name: `W2-10:${sc.label}`,
@@ -2276,9 +2358,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(copyItem.icon, 'check')
     assert.equal(copyItem.text, '已复制')
     assert.equal(copyItem.tone, 'success')
-    // No copied badge yet on the 2nd line because copied op failed to write
-    const line2 = copyItem.tooltip?.split('\n')[1] ?? ''
-    assert.equal(line2.includes('已复制过'), false)
+    // No copied badge yet on the preview segment because copied op failed to write
+    const previewSeg = copyItem.tooltip?.split(' · ')[1] ?? ''
+    assert.equal(previewSeg.includes('已复制过'), false)
 
     const markFailLogs = worker.logs.filter((l) => l.includes('copied_mark_failed'))
     assert.equal(markFailLogs.length, 1)
@@ -2492,8 +2574,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(countItem.tone, 'neutral')
       assert.equal(countItem.icon, 'edit')
       assert.equal(countItem.text, '')
-      assert.equal(countItem.tooltip?.includes('点击打开 On Deck'), true)
-      assert.equal(countItem.tooltip?.includes(ZH_GROUP_LINES), true)
+      assert.equal(countItem.tooltip?.includes(ZH_GROUP_HINT), true)
       assert.equal(countItem.tooltip?.includes('没打开面板'), false)
 
       allWorkerAudits.push({
@@ -2541,9 +2622,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(countMissed.icon, 'info')
       assert.equal(countMissed.text, '打不开')
       assert.equal(countMissed.tone, 'warning')
-      assert.equal(countMissed.tooltip?.includes(ZH_GROUP_LINES), true)
+      assert.equal(countMissed.tooltip?.includes(ZH_GROUP_HINT), false)
       assert.equal(
-        countMissed.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(countMissed.tooltip),
         '上次 14:46：没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点'
       )
 
@@ -2589,7 +2670,11 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(countMissed.icon, 'info')
       assert.equal(countMissed.text, '打不开')
       assert.equal(countMissed.tone, 'warning')
-      assert.equal(countMissed.tooltip?.includes(ZH_GROUP_LINES), true)
+      assert.equal(countMissed.tooltip?.includes(ZH_GROUP_HINT), false)
+      assert.equal(
+        lastTooltipSegment(countMissed.tooltip),
+        '上次 14:47：没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点'
+      )
 
       allWorkerAudits.push({
         name: 'W2-14:no-shown',
@@ -2629,7 +2714,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(countFail.tone, 'neutral')
       assert.equal(countFail.icon, 'edit')
       assert.equal(countFail.tooltip?.includes('在右侧栏点 ✎ 标签打开 On Deck'), true)
-      assert.equal(countFail.tooltip?.includes(ZH_GROUP_LINES), true)
+      assert.equal(countFail.tooltip?.includes(ZH_GROUP_HINT), false)
 
       allWorkerAudits.push({
         name: 'W2-14:cli-fail',
@@ -2667,12 +2752,12 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(getLatestStatusBarById(host, 'park').text, 'Park clipboard')
     assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest')
     assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('On Deck · No parked drafts yet'), true)
-    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_LINES), true)
+    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true)
 
     await worker.command(COMMAND_PARK_CLIPBOARD)
     assert.equal(getLatestStatusBarById(host, 'park').text, 'Parked')
     assert.equal(
-      getLatestStatusBarById(host, 'park').tooltip?.split('\n').at(-1),
+      lastTooltipSegment(getLatestStatusBarById(host, 'park').tooltip),
       'Last 14:50: Parked "English mode d…". Click back into your input box to keep typing'
     )
     assert.equal(getLatestStatusBarById(host, 'count').text, '1 on deck')
@@ -2680,7 +2765,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.command(COMMAND_COPY_LATEST)
     assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copied')
     assert.equal(
-      getLatestStatusBarById(host, 'copy').tooltip?.split('\n').at(-1),
+      lastTooltipSegment(getLatestStatusBarById(host, 'copy').tooltip),
       'Last 14:50: Copied "English mode d…". Click back into your input box, then press ⌘V'
     )
 
@@ -2748,7 +2833,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         assert.equal(getLatestStatusBarById(tc.host, 'park').text, 'Park clipboard', `case=${tc.label}`)
         assert.equal(getLatestStatusBarById(tc.host, 'copy').text, 'Copy latest', `case=${tc.label}`)
         assert.equal(
-          getLatestStatusBarById(tc.host, 'count').tooltip?.includes('Click to open On Deck'),
+          getLatestStatusBarById(tc.host, 'count').tooltip?.includes(EN_GROUP_HINT),
           true,
           `case=${tc.label}`
         )
@@ -2839,7 +2924,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(parkNext.text, 'Parked')
     assert.equal(parkNext.tone, 'success')
     assert.equal(
-      parkNext.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(parkNext.tooltip),
       'Last 14:55: Parked "Second English…". Click back into your input box to keep typing'
     )
 
@@ -3257,7 +3342,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(double.calls.length, 1)
       assert.equal(double.calls[0].stdinText, '检查部署日志')
       assert.equal(
-        getLatestStatusBarById(host, 'copy').tooltip?.split('\n').at(-1),
+        lastTooltipSegment(getLatestStatusBarById(host, 'copy').tooltip),
         '上次 15:30：已复制「检查部署日志」。这条还有 2 张图片，到面板里复制'
       )
 
@@ -3580,7 +3665,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '停放失败')
       assert.equal(parkItem.tone, 'danger')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         '上次 15:40：On Deck 存不下更多草稿了；删掉几条长草稿再停放'
       )
 
@@ -3626,7 +3711,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, 'Park failed')
       assert.equal(parkItem.tone, 'danger')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         'Last 15:40: On Deck is full; delete a few long drafts, then park again'
       )
 
@@ -3730,7 +3815,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '停放失败')
       assert.equal(parkItem.tone, 'danger')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         '上次 15:40：On Deck 存不下更多草稿了；删掉几条长草稿再停放'
       )
 
@@ -3834,8 +3919,8 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '已停放')
       assert.equal(parkItem.tone, 'success')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
-        '上次 16:00：已停放一张图片（1280×720 · 800 KB）。点回输入框继续打字'
+        lastTooltipSegment(parkItem.tooltip),
+        '上次 16:00：已停放一张图片（1280×720，800 KB）。点回输入框继续打字'
       )
 
       const countItem = getLatestStatusBarById(host, 'count')
@@ -3952,8 +4037,8 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, 'Parked')
       assert.equal(parkItem.tone, 'success')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
-        'Last 16:00: Parked an image (1920×1080 · 2.0 MB). Click back into your input box to keep typing'
+        lastTooltipSegment(parkItem.tooltip),
+        'Last 16:00: Parked an image (1920×1080, 2.0 MB). Click back into your input box to keep typing'
       )
 
       allWorkerAudits.push({
@@ -4094,7 +4179,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '图片太大')
       assert.equal(parkItem.tone, 'warning')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         '上次 16:02：剪贴板里的图片 12.1 MB，每张最多 10 MB；没有停放'
       )
 
@@ -4178,7 +4263,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '图片太大')
       assert.equal(parkItem.tone, 'warning')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         '上次 16:02：On Deck 的图片已经占满 300 MB；没有停放'
       )
 
@@ -4398,7 +4483,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(parkItem.text, '停放失败')
       assert.equal(parkItem.tone, 'danger')
       assert.equal(
-        parkItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(parkItem.tooltip),
         '上次 16:05：没读到剪贴板。剪贴板里的文字还在，可以再点一次'
       )
 
@@ -4634,7 +4719,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(copyItem.text, '已复制')
       assert.equal(copyItem.tone, 'success')
       assert.equal(
-        copyItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(copyItem.tooltip),
         '上次 16:10：已复制一张图片。先点回输入框，再按 ⌘V'
       )
 
@@ -4704,7 +4789,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       assert.equal(copyItem.text, '复制失败')
       assert.equal(copyItem.tone, 'danger')
       assert.equal(
-        copyItem.tooltip?.split('\n').at(-1),
+        lastTooltipSegment(copyItem.tooltip),
         '上次 16:10：没能把图片放进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，另存为文件'
       )
 
@@ -4779,7 +4864,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     assert.equal(parkItem.text, '已停放过')
     assert.equal(parkItem.tone, 'neutral')
     assert.equal(
-      parkItem.tooltip?.split('\n').at(-1),
+      lastTooltipSegment(parkItem.tooltip),
       '上次 16:17：这段已经在 On Deck 里了（2 分钟前停放），没有重复添加'
     )
 
@@ -4792,6 +4877,336 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       refusals: [...worker.refusals]
     })
     await worker.deactivate()
+  })
+
+  test('X1-01: strict mockHost rejects tooltip > 256, text > 64, invalid icon, and invalid tone with code=invalid_params', async () => {
+    const host = mockHost({ capabilities: ['storage:own'] })
+    let capturedApi: Parameters<NonNullable<Parameters<typeof mountWorker>[0]['default']>>[0] | null = null
+    const probe = await mountWorker(
+      {
+        default: (orca) => {
+          capturedApi = orca
+        }
+      },
+      { host, commands: [] }
+    )
+    assert.ok(capturedApi)
+    const callUpdate = (params: Record<string, unknown>) =>
+      (capturedApi!.host.call as (m: string, p: unknown) => Promise<unknown>)('statusBar.update', params)
+
+    const cases: Array<{ label: string; params: Record<string, unknown> }> = [
+      {
+        label: 'tooltip-257',
+        params: { id: 'count', icon: 'edit', text: '1 on deck', tone: 'neutral', tooltip: 'a'.repeat(257) }
+      },
+      {
+        label: 'text-65',
+        params: { id: 'count', icon: 'edit', text: 'x'.repeat(65), tone: 'neutral', tooltip: 'ok' }
+      },
+      {
+        label: 'invalid-icon',
+        params: { id: 'count', icon: 'not-a-valid-icon', text: 'ok', tone: 'neutral', tooltip: 'ok' }
+      },
+      {
+        label: 'invalid-tone',
+        params: { id: 'count', icon: 'edit', text: 'ok', tone: 'magenta', tooltip: 'ok' }
+      }
+    ]
+
+    for (const tc of cases) {
+      await assert.rejects(
+        () => callUpdate(tc.params),
+        (err: unknown) =>
+          typeof err === 'object' &&
+          err !== null &&
+          (err as { code?: unknown }).code === 'invalid_params'
+      )
+    }
+
+    // Valid exact boundary (tooltip 256, text 64) succeeds!
+    const okRes = await callUpdate({
+      id: 'count',
+      icon: 'edit',
+      text: 'x'.repeat(64),
+      tone: 'neutral',
+      tooltip: 'y'.repeat(256)
+    })
+    assert.deepEqual(okRes, { ok: true })
+    await probe.deactivate()
+  })
+
+  test('X1-02: en pencil open-miss regression on strict host never triggers invalid_params and never freezes count on restore, parkClipboard, or storage delete', async () => {
+    const baseNow = new Date(2026, 11, 10, 16, 20, 0).getTime()
+    const clock = new FakeClock(baseNow)
+    const img1 = makeFakeDraftImage('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    const img2 = makeFakeDraftImage('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+    const img3 = makeFakeDraftImage('cccccccccccccccccccccccccccccccc')
+    const img4 = makeFakeDraftImage('dddddddddddddddddddddddddddddddd')
+    const emojiDraftText = `${'😀'.repeat(30)} extra text after worst-case emoji preview`
+
+    const initialDrafts: DraftsData = {
+      v: 1,
+      items: [
+        {
+          id: 'd-1',
+          text: emojiDraftText,
+          parkedAt: baseNow - 30_000,
+          updatedAt: baseNow - 30_000,
+          images: [img1, img2, img3, img4]
+        },
+        { id: 'd-2', text: 'Second draft', parkedAt: baseNow - 60_000, updatedAt: baseNow - 60_000 },
+        { id: 'd-3', text: 'Third draft', parkedAt: baseNow - 90_000, updatedAt: baseNow - 90_000 }
+      ],
+      deleted: []
+    }
+
+    const double = createExecDouble([
+      { kind: 'ok' }, // ondeck.open CLI succeeds (group room -> no panel check-in)
+      { kind: 'ok', stdout: 'Fourth parked from clipboard' } // parkClipboard
+    ])
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        uiLocale: { v: 1, locale: 'en' },
+        drafts: toJsonDrafts(initialDrafts)
+      }
+    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    assert.equal(getLatestStatusBarById(host, 'count').text, '3 on deck')
+    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true)
+
+    // 1) Trigger ondeck.open with NO panel check-in (group room open-miss)
+    await worker.command(COMMAND_OPEN)
+    await clock.advance(PANEL_SHOWN_WAIT_MS)
+
+    const countMissed = getLatestStatusBarById(host, 'count')
+    assert.equal(countMissed.icon, 'info')
+    assert.equal(countMissed.text, "Can't open")
+    assert.equal(countMissed.tone, 'warning')
+    assert.ok((countMissed.tooltip?.length ?? 0) <= STATUS_BAR_TOOLTIP_MAX_LENGTH)
+    assert.equal(/[\r\n]/.test(countMissed.tooltip ?? ''), false)
+    assert.equal(countMissed.tooltip?.includes(EN_GROUP_HINT), false)
+    assert.equal(
+      lastTooltipSegment(countMissed.tooltip),
+      'Last 16:20: Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat'
+    )
+    assert.deepEqual(host.refusals, [], 'zero invalid_params refusals on open-miss')
+    assert.equal(
+      worker.logs.some((l) => l.includes('invalid_params')),
+      false,
+      'zero invalid_params logs on open-miss'
+    )
+
+    // 2) After 5s, restores cleanly to neutral "3 on deck" (not frozen!)
+    await clock.advance(OPEN_MISS_MS)
+    const countRestored = getLatestStatusBarById(host, 'count')
+    assert.equal(countRestored.icon, 'edit')
+    assert.equal(countRestored.text, '3 on deck')
+    assert.equal(countRestored.tone, 'neutral')
+    assert.equal(countRestored.tooltip?.includes(EN_GROUP_HINT), false)
+    assert.equal(
+      lastTooltipSegment(countRestored.tooltip),
+      'Last 16:20: Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat'
+    )
+
+    // 3) Subsequent parkClipboard updates count to "4 on deck" cleanly!
+    await worker.command(COMMAND_PARK_CLIPBOARD)
+    assert.equal(getLatestStatusBarById(host, 'count').text, '4 on deck')
+    assert.equal(getLatestStatusBarById(host, 'park').text, 'Parked')
+
+    // 4) Subsequent storage delete updates count cleanly (not frozen!)
+    const afterDeleteDrafts: DraftsData = {
+      v: 1,
+      items: initialDrafts.items.slice(1), // 2 items left in drafts (+ 1 unmerged inbox = 3 on deck)
+      deleted: [
+        {
+          id: initialDrafts.items[0].id,
+          text: initialDrafts.items[0].text,
+          parkedAt: initialDrafts.items[0].parkedAt,
+          deletedAt: clock.now(),
+          images: initialDrafts.items[0].images
+        }
+      ]
+    }
+    const writerPanel = () =>
+      h(
+        Stack,
+        null,
+        h(Button, { onPress: () => storage.set('drafts', toJsonDrafts(afterDeleteDrafts)) }, 'del-draft')
+      )
+    const panel = await mount(writerPanel, { host })
+    await panel.press({ type: 'Button', text: 'del-draft' })
+    await waitForStatusBarPredicate(
+      host,
+      (updates) => getLatestStatusBarById(host, 'count').text === '3 on deck',
+      'count drops to 3 on deck after storage delete'
+    )
+    assert.equal(getLatestStatusBarById(host, 'count').text, '3 on deck')
+    assert.deepEqual(host.refusals, [], 'zero invalid_params refusals across entire open-miss lifecycle')
+    assert.equal(worker.logs.some((l) => l.includes('invalid_params')), false)
+
+    allWorkerAudits.push({
+      name: 'X1-02:en-open-miss-non-freeze',
+      host,
+      externalSetKeys: ['drafts'],
+      allowWorkerParkWrites: true,
+      logs: [...worker.logs],
+      refusals: [...worker.refusals, ...panel.refusals]
+    })
+    await panel.unmount()
+    await worker.deactivate()
+  })
+
+  test('X1-03: 1x self-healing retry on invalid_params retries once with title-only tooltip, logs 1 safe line, clears stale lastLines, and never loops when retry also fails', async () => {
+    const baseNow = new Date(2026, 11, 10, 16, 25, 0).getTime()
+    const secretDraft = 'TOP_SECRET_DRAFT_RETRY_GUARD_777'
+    const secretClipboard = 'TOP_SECRET_CLIP_RETRY_GUARD_888'
+    allSensitiveStrings.push(secretDraft, secretClipboard)
+
+    // Part 1: First park update after parkClipboard rejects with code='invalid_params' -> retries ONCE immediately with same id/text/icon/tone and title-only tooltip -> succeeds!
+    {
+      const clock = new FakeClock(baseNow)
+      let armedRejectParkOnce = false
+      const observedParkCalls: StatusBarUpdateParams[] = []
+
+      const double = createExecDouble([
+        { kind: 'ok', stdout: secretClipboard },
+        { kind: 'ok', stdout: 'Second clean draft' }
+      ])
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: { v: 1, locale: 'en' },
+          drafts: toJsonDrafts({
+            v: 1,
+            items: [{ id: 'd1', text: secretDraft, parkedAt: baseNow - 60_000, updatedAt: baseNow - 60_000 }],
+            deleted: []
+          })
+        },
+        results: {
+          'statusBar.update': (params: unknown) => {
+            const p = params as StatusBarUpdateParams
+            if (p.id === 'park' && armedRejectParkOnce) {
+              observedParkCalls.push(p)
+              if (observedParkCalls.length === 1) {
+                throw hostError('invalid_params', 'simulated host rejection')
+              }
+            }
+            return { ok: true }
+          }
+        }
+      })
+
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      armedRejectParkOnce = true
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      armedRejectParkOnce = false
+
+      assert.equal(observedParkCalls.length, 2, 'worker must retry exactly once on invalid_params')
+      // First call had full fitted tooltip including Last segment
+      assert.equal(observedParkCalls[0].id, 'park')
+      assert.equal(observedParkCalls[0].text, 'Parked')
+      assert.equal(observedParkCalls[0].icon, 'check')
+      assert.equal(observedParkCalls[0].tone, 'success')
+      assert.equal(observedParkCalls[0].tooltip?.includes('Last 16:25:'), true)
+
+      // Retry call kept exact same id, text, icon, tone and reduced tooltip to title-only!
+      assert.deepEqual(observedParkCalls[1], {
+        id: 'park',
+        icon: 'check',
+        text: 'Parked',
+        tone: 'success',
+        tooltip: 'Park text from clipboard'
+      })
+
+      // Exactly 1 concise diagnostic log line with item id and code ONLY — ZERO draft text, clipboard text, or paths!
+      const statusBarLogs = worker.logs.filter((l) => l.includes('statusBar update'))
+      assert.equal(statusBarLogs.length, 1)
+      assert.match(statusBarLogs[0], /id=park/)
+      assert.match(statusBarLogs[0], /code=invalid_params/)
+      assert.equal(statusBarLogs[0].includes(secretDraft), false)
+      assert.equal(statusBarLogs[0].includes(secretClipboard), false)
+      assert.equal(statusBarLogs[0].includes(currentTestImagesDir), false)
+      assert.equal(statusBarLogs[0].includes('Application Support'), false)
+
+      // After 3s timer expires, park restores cleanly without the stale Last segment (never frozen!)
+      await clock.advance(RESULT_MS_OK)
+      const parkRestored = getLatestStatusBarById(host, 'park')
+      assert.equal(parkRestored.text, 'Park clipboard')
+      assert.equal(parkRestored.tooltip, 'Park text from clipboard · Cut with ⌘A ⌘X, then click')
+
+      await worker.deactivate()
+    }
+
+    // Part 2: Both initial call AND title-only retry reject with invalid_params (including message-only error without .code) -> retries AT MOST ONCE (total 2 calls), never loops!
+    {
+      const clock = new FakeClock(baseNow)
+      let armedRejectAllCount = false
+      const observedCountCalls: StatusBarUpdateParams[] = []
+
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: { v: 1, locale: 'en' } },
+        results: {
+          'statusBar.update': (params: unknown) => {
+            const p = params as StatusBarUpdateParams
+            if (p.id === 'count' && armedRejectAllCount) {
+              observedCountCalls.push(p)
+              if (observedCountCalls.length === 1) {
+                throw new Error('host rejected with invalid_params')
+              }
+              throw hostError('invalid_params', 'retry also rejected')
+            }
+            return { ok: true }
+          }
+        }
+      })
+
+      const double = createExecDouble([{ kind: 'error', error: { code: 1 } }])
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      armedRejectAllCount = true
+      await worker.command(COMMAND_OPEN)
+      armedRejectAllCount = false
+
+      assert.equal(observedCountCalls.length, 2, 'must NOT retry more than once when retry also fails')
+      assert.equal(observedCountCalls[1].tooltip, 'On Deck · No parked drafts yet')
+      const retryLogs = worker.logs.filter((l) => l.includes('statusBar update'))
+      assert.equal(retryLogs.length, 2)
+      assert.match(retryLogs[0], /id=count.*code=invalid_params/)
+      assert.match(retryLogs[1], /id=count.*code=invalid_params/)
+
+      await worker.deactivate()
+    }
   })
 
   test('W2-15: across all worker tests, worker ONLY sets new inbox.* keys and ONLY deletes own older copied inbox.* keys, never writes drafts/compose/uiLocale/backups, ZERO refusals', () => {
@@ -4814,6 +5229,31 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
           allowedMethods.has(call.method),
           `${audit.name} called unexpected host method: ${call.method}`
         )
+        if (call.method === 'statusBar.update') {
+          const p = call.params as StatusBarUpdateParams
+          assert.ok(
+            typeof p.text === 'string' && p.text.length <= STATUS_BAR_TEXT_MAX_LENGTH,
+            `${audit.name} statusBar.update text > 64: ${JSON.stringify(p.text)}`
+          )
+          assert.ok(
+            typeof p.tooltip === 'string' && p.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LENGTH,
+            `${audit.name} statusBar.update tooltip > 256: len=${p.tooltip?.length}`
+          )
+          assert.equal(
+            /[\r\n]/.test(p.tooltip!),
+            false,
+            `${audit.name} statusBar.update tooltip contains newline: ${JSON.stringify(p.tooltip)}`
+          )
+          assert.equal(
+            /[\r\n]/.test(p.text!),
+            false,
+            `${audit.name} statusBar.update text contains newline: ${JSON.stringify(p.text)}`
+          )
+          assert.equal(hasLoneSurrogate(p.tooltip!), false, `${audit.name} tooltip has lone surrogate`)
+          assert.equal(hasLoneSurrogate(p.text!), false, `${audit.name} text has lone surrogate`)
+          assert.equal(STATUS_BAR_VALID_ICON_SET.has(p.icon ?? ''), true, `${audit.name} invalid icon: ${p.icon}`)
+          assert.equal(STATUS_BAR_VALID_TONE_SET.has(p.tone ?? ''), true, `${audit.name} invalid tone: ${p.tone}`)
+        }
       }
 
       const externalRemaining = [...audit.externalSetKeys]

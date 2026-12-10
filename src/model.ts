@@ -24,6 +24,107 @@ export const IMAGE_UPLOAD_TIMEOUT_MS = 60_000
 export const IMAGE_GC_DEBOUNCE_MS = 5_000
 export const IMAGE_GC_GRACE_MS = 10 * 60 * 1000
 export const DRAFTS_BUDGET_BYTES = 240_000
+export const STATUS_BAR_TOOLTIP_MAX_LENGTH = 256
+export const STATUS_BAR_TEXT_MAX_LENGTH = 64
+export const STATUS_BAR_TOOLTIP_SEPARATOR = ' · ' as const
+export const STATUS_BAR_VALID_ICONS = [
+  'activity',
+  'bar-chart-3',
+  'bell',
+  'blocks',
+  'book',
+  'bot',
+  'bug',
+  'calendar',
+  'cloud',
+  'code',
+  'database',
+  'file-text',
+  'flag',
+  'folder',
+  'gauge',
+  'globe',
+  'hammer',
+  'layers',
+  'lightbulb',
+  'package',
+  'plug',
+  'puzzle',
+  'rocket',
+  'star',
+  'terminal',
+  'wrench',
+  'zap',
+  'add',
+  'remove',
+  'delete',
+  'edit',
+  'refresh',
+  'search',
+  'settings',
+  'check',
+  'close',
+  'info',
+  'warning',
+  'error',
+  'open-external',
+  'copy',
+  'download',
+  'upload',
+  'play',
+  'pause',
+  'stop',
+  'more',
+  'expand',
+  'collapse',
+  'next',
+  'filter',
+  'branch',
+  'file',
+  'agent',
+  'link'
+] as const
+export type StatusBarPanelIcon = (typeof STATUS_BAR_VALID_ICONS)[number]
+export const STATUS_BAR_VALID_ICON_SET: ReadonlySet<string> = new Set(STATUS_BAR_VALID_ICONS)
+
+export const STATUS_BAR_VALID_TONES = [
+  'neutral',
+  'accent',
+  'success',
+  'warning',
+  'danger'
+] as const
+export type StatusBarTone = (typeof STATUS_BAR_VALID_TONES)[number]
+export const STATUS_BAR_VALID_TONE_SET: ReadonlySet<string> = new Set(STATUS_BAR_VALID_TONES)
+
+export type StatusBarTooltipPriority = 1 | 2 | 3 | 4
+
+export interface StatusBarTooltipSegment {
+  readonly text: string
+  readonly priority: StatusBarTooltipPriority
+}
+
+export interface StatusBarUpdateInput<
+  Id extends string = string,
+  Icon extends StatusBarPanelIcon = StatusBarPanelIcon
+> {
+  readonly id: Id
+  readonly icon: Icon
+  readonly text: string
+  readonly tone: StatusBarTone
+  readonly tooltipSegments: readonly StatusBarTooltipSegment[]
+}
+
+export interface FittedStatusBarUpdate<
+  Id extends string = string,
+  Icon extends StatusBarPanelIcon = StatusBarPanelIcon
+> {
+  readonly id: Id
+  readonly icon: Icon
+  readonly text: string
+  readonly tone: StatusBarTone
+  readonly tooltip: string
+}
 export const ALLOWED_IMAGE_MIMES = [
   'image/png',
   'image/jpeg',
@@ -1467,4 +1568,135 @@ export function getDraftPreviewLabel(
     ? `［图片 ${imageCount} 张］`
     : `[${imageCount} ${imageCount === 1 ? 'image' : 'images'}]`
   return `${textPreview} ${suffix}`
+}
+
+/**
+ * Truncates `text` to at most `maxLength` UTF-16 code units at a grapheme
+ * cluster boundary and appends `'…'` only when truncation occurs.
+ */
+export function clampTextWithEllipsis(text: string, maxLength: number): string {
+  if (maxLength <= 0 || text.length === 0) return ''
+  if (text.length <= maxLength) return text
+  if (maxLength === 1) return '…'
+  return `${clampText(text, maxLength - 1)}…`
+}
+
+function normalizeTooltipSegment(text: string): string {
+  return text.replace(/[\r\n]+/g, ' ').trim()
+}
+
+/**
+ * Normalizes and joins non-empty prioritized tooltip segments into a single line
+ * separated by `' · '` (no `\n` or `\r`), fitting raw UTF-16 `.length` within
+ * `maxLength` (default `STATUS_BAR_TOOLTIP_MAX_LENGTH = 256`).
+ *
+ * Priority order (1 = highest, 4 = lowest):
+ * - 1: title (kept last)
+ * - 2: "Last …" result segment
+ * - 3: draft preview
+ * - 4: short hint (including group-room hint; dropped first)
+ *
+ * Drops whole segments from lowest priority (4 -> 3 -> 2, last segment first within
+ * the same priority) while preserving display order of surviving segments. Only
+ * truncates at a grapheme boundary with `'…'` if Priority 1 alone exceeds `maxLength`.
+ */
+export function fitStatusBarTooltip(
+  segments: readonly StatusBarTooltipSegment[],
+  maxLength: number = STATUS_BAR_TOOLTIP_MAX_LENGTH
+): string {
+  if (maxLength <= 0) return ''
+  const active: Array<{ text: string; priority: StatusBarTooltipPriority }> = []
+  for (const segment of segments) {
+    const normalized = normalizeTooltipSegment(segment.text)
+    if (normalized.length > 0) {
+      active.push({ text: normalized, priority: segment.priority })
+    }
+  }
+  if (active.length === 0) return ''
+
+  let joined = active.map((seg) => seg.text).join(STATUS_BAR_TOOLTIP_SEPARATOR)
+  if (joined.length <= maxLength) {
+    return joined
+  }
+
+  for (const priority of [4, 3, 2] as const) {
+    while (joined.length > maxLength) {
+      let dropIndex = -1
+      for (let i = active.length - 1; i >= 0; i -= 1) {
+        if (active[i].priority === priority) {
+          dropIndex = i
+          break
+        }
+      }
+      if (dropIndex === -1) {
+        break
+      }
+      active.splice(dropIndex, 1)
+      joined = active.map((seg) => seg.text).join(STATUS_BAR_TOOLTIP_SEPARATOR)
+    }
+    if (joined.length <= maxLength) {
+      return joined
+    }
+  }
+
+  return clampTextWithEllipsis(joined, maxLength)
+}
+
+/**
+ * Builds a single-line, title-only fitted tooltip (first non-empty Priority 1
+ * segment, falling back to first non-empty segment) for the self-healing
+ * `invalid_params` retry.
+ */
+export function fitStatusBarTooltipTitleOnly(
+  segments: readonly StatusBarTooltipSegment[],
+  maxLength: number = STATUS_BAR_TOOLTIP_MAX_LENGTH
+): string {
+  if (maxLength <= 0) return ''
+  let fallbackText = ''
+  for (const segment of segments) {
+    const normalized = normalizeTooltipSegment(segment.text)
+    if (normalized.length === 0) continue
+    if (segment.priority === 1) {
+      return clampTextWithEllipsis(normalized, maxLength)
+    }
+    if (fallbackText.length === 0) {
+      fallbackText = normalized
+    }
+  }
+  return fallbackText.length > 0 ? clampTextWithEllipsis(fallbackText, maxLength) : ''
+}
+
+/**
+ * Fits all status bar update fields to Orca's raw UTF-16 length limits
+ * (`text <= 64`, `tooltip <= 256`, single-line `' · '` segments without `\n`/`\r`)
+ * without splitting grapheme clusters.
+ */
+export function fitStatusBarUpdate<
+  Id extends string = string,
+  Icon extends StatusBarPanelIcon = StatusBarPanelIcon
+>(input: StatusBarUpdateInput<Id, Icon>): FittedStatusBarUpdate<Id, Icon> {
+  return {
+    id: input.id,
+    icon: input.icon,
+    text: clampTextWithEllipsis(input.text.replace(/[\r\n]+/g, ' '), STATUS_BAR_TEXT_MAX_LENGTH),
+    tone: input.tone,
+    tooltip: fitStatusBarTooltip(input.tooltipSegments, STATUS_BAR_TOOLTIP_MAX_LENGTH)
+  }
+}
+
+/**
+ * Builds the 1x self-healing retry payload keeping `id`, `icon`, `text`, and `tone`
+ * identical to `fitStatusBarUpdate()` while reducing `tooltip` to the fitted title segment only.
+ */
+export function fitStatusBarTitleOnlyUpdate<
+  Id extends string = string,
+  Icon extends StatusBarPanelIcon = StatusBarPanelIcon
+>(input: StatusBarUpdateInput<Id, Icon>): FittedStatusBarUpdate<Id, Icon> {
+  return {
+    id: input.id,
+    icon: input.icon,
+    text: clampTextWithEllipsis(input.text.replace(/[\r\n]+/g, ' '), STATUS_BAR_TEXT_MAX_LENGTH),
+    tone: input.tone,
+    tooltip: fitStatusBarTooltipTitleOnly(input.tooltipSegments, STATUS_BAR_TOOLTIP_MAX_LENGTH)
+  }
 }

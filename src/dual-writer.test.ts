@@ -11,10 +11,11 @@ import {
   beforeEach,
   describe,
   hostError,
-  mockHost,
+  mockHost as rawMockHost,
   mountWorker,
   test,
   type MockHost,
+  type MockHostOptions,
   type TestWorker
 } from 'orca/testing'
 import {
@@ -37,7 +38,73 @@ import {
   type ExecFileOptions,
   type WorkerDeps
 } from './worker'
-import { applyInbox, countParked, isInboxKey, type DraftsData } from './model'
+import {
+  STATUS_BAR_TEXT_MAX_LENGTH,
+  STATUS_BAR_TOOLTIP_MAX_LENGTH,
+  STATUS_BAR_VALID_ICON_SET,
+  STATUS_BAR_VALID_TONE_SET,
+  applyInbox,
+  countParked,
+  isInboxKey,
+  type DraftsData
+} from './model'
+
+function validateStatusBarUpdateParams(params: unknown): void {
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) {
+    throw hostError('invalid_params', 'statusBar.update params must be an object')
+  }
+  const rec = params as Record<string, unknown>
+  if (typeof rec.id !== 'string' || rec.id.length === 0) {
+    throw hostError('invalid_params', 'statusBar.update id must be a non-empty string')
+  }
+  if (rec.text !== undefined) {
+    if (typeof rec.text !== 'string' || rec.text.length > STATUS_BAR_TEXT_MAX_LENGTH) {
+      throw hostError(
+        'invalid_params',
+        `statusBar.update text exceeds ${STATUS_BAR_TEXT_MAX_LENGTH} chars`
+      )
+    }
+  }
+  if (rec.tooltip !== undefined) {
+    if (typeof rec.tooltip !== 'string' || rec.tooltip.length > STATUS_BAR_TOOLTIP_MAX_LENGTH) {
+      throw hostError(
+        'invalid_params',
+        `statusBar.update tooltip exceeds ${STATUS_BAR_TOOLTIP_MAX_LENGTH} chars`
+      )
+    }
+  }
+  if (rec.icon !== undefined) {
+    if (typeof rec.icon !== 'string' || !STATUS_BAR_VALID_ICON_SET.has(rec.icon)) {
+      throw hostError('invalid_params', `statusBar.update invalid icon: ${String(rec.icon)}`)
+    }
+  }
+  if (rec.tone !== undefined) {
+    if (typeof rec.tone !== 'string' || !STATUS_BAR_VALID_TONE_SET.has(rec.tone)) {
+      throw hostError('invalid_params', `statusBar.update invalid tone: ${String(rec.tone)}`)
+    }
+  }
+}
+
+function mockHost(options?: MockHostOptions): MockHost {
+  const customStatusBarResult = options?.results?.['statusBar.update']
+  const statusBarHandler = (params: unknown) => {
+    validateStatusBarUpdateParams(params)
+    if (typeof customStatusBarResult === 'function') {
+      return (customStatusBarResult as (p: unknown) => unknown)(params)
+    }
+    if (customStatusBarResult !== undefined) {
+      return customStatusBarResult
+    }
+    return { ok: true }
+  }
+  return rawMockHost({
+    ...options,
+    results: {
+      ...(options?.results ?? {}),
+      'statusBar.update': statusBarHandler
+    }
+  })
+}
 
 const fs = nodeFsPromises as unknown as {
   mkdtemp(prefix: string): Promise<string>

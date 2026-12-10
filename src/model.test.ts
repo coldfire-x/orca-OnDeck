@@ -25,6 +25,13 @@ import {
   RESULT_MS_WARN,
   SCHEMA_VERSION,
   SHA256_REGEX,
+  STATUS_BAR_TEXT_MAX_LENGTH,
+  STATUS_BAR_TOOLTIP_MAX_LENGTH,
+  STATUS_BAR_TOOLTIP_SEPARATOR,
+  STATUS_BAR_VALID_ICONS,
+  STATUS_BAR_VALID_ICON_SET,
+  STATUS_BAR_VALID_TONES,
+  STATUS_BAR_VALID_TONE_SET,
   STORAGE_KEY_COMPOSE,
   STORAGE_KEY_DRAFTS,
   STORAGE_KEY_UI_LOCALE,
@@ -34,6 +41,7 @@ import {
   checkImageAddLimits,
   clampCopyStepIndex,
   clampText,
+  clampTextWithEllipsis,
   clearCopiedDrafts,
   cloneDrafts,
   collectOrphanedImageIds,
@@ -51,6 +59,10 @@ import {
   editDraftImages,
   finishEditDraft,
   fitDraftsBudget,
+  fitStatusBarTitleOnlyUpdate,
+  fitStatusBarTooltip,
+  fitStatusBarTooltipTitleOnly,
+  fitStatusBarUpdate,
   formatImageSize,
   formatNumber,
   getCardPreview,
@@ -1805,5 +1817,178 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
       assert.equal(retried.drafts.items[1].id, 'in-1')
       assert.equal(retried.drafts.items.length, 14)
     }
+  })
+})
+
+describe('On Deck v0.3.1 status bar fitting (X1)', () => {
+  test('exports exact Orca status bar limits, separator, icons, and tones', () => {
+    assert.equal(STATUS_BAR_TOOLTIP_MAX_LENGTH, 256)
+    assert.equal(STATUS_BAR_TEXT_MAX_LENGTH, 64)
+    assert.equal(STATUS_BAR_TOOLTIP_SEPARATOR, ' · ')
+    assert.deepEqual(STATUS_BAR_VALID_TONES, ['neutral', 'accent', 'success', 'warning', 'danger'])
+    assert.equal(STATUS_BAR_VALID_TONE_SET.size, 5)
+    for (const icon of ['download', 'copy', 'edit', 'check', 'info', 'warning']) {
+      assert.equal(STATUS_BAR_VALID_ICON_SET.has(icon), true)
+    }
+    assert.equal(STATUS_BAR_VALID_ICONS.length, STATUS_BAR_VALID_ICON_SET.size)
+    assert.equal(STATUS_BAR_VALID_ICON_SET.has('nonexistent-icon'), false)
+  })
+
+  test('fitStatusBarTooltip joins segments with " · ", strips newlines, and drops strictly in priority order (4 -> 3 -> 2 -> 1)', () => {
+    // Strips \n and \r inside segments and omits empty segments
+    const singleLine = fitStatusBarTooltip([
+      { text: 'Title\nline', priority: 1 },
+      { text: '   ', priority: 3 },
+      { text: 'Preview\r\ncontent', priority: 3 },
+      { text: 'Short hint', priority: 4 }
+    ])
+    assert.equal(singleLine, 'Title line · Preview content · Short hint')
+    assert.equal(/[\r\n]/.test(singleLine), false)
+
+    // Exact drop order: short hint (4) -> preview (3) -> Last (2) -> title (1), preserving display order
+    const title = 'T'.repeat(80)
+    const preview = 'P'.repeat(90)
+    const hint = 'H'.repeat(80)
+    const last = 'L'.repeat(90)
+
+    // All 4 combined = 80 + 3 + 90 + 3 + 80 + 3 + 90 = 349 > 256
+    // Drop priority 4 (hint): 80 + 3 + 90 + 3 + 90 = 266 > 256
+    // Drop priority 3 (preview): 80 + 3 + 90 = 173 <= 256 -> keeps title · last in display order!
+    const dropped4And3 = fitStatusBarTooltip([
+      { text: title, priority: 1 },
+      { text: preview, priority: 3 },
+      { text: hint, priority: 4 },
+      { text: last, priority: 2 }
+    ])
+    assert.equal(dropped4And3, `${title} · ${last}`)
+    assert.equal(dropped4And3.length, 173)
+
+    // Only priority 4 needs dropping: 80 + 3 + 70 + 3 + 70 = 226 <= 256 (with hint = 309 > 256)
+    const preview70 = 'P'.repeat(70)
+    const last70 = 'L'.repeat(70)
+    const dropped4Only = fitStatusBarTooltip([
+      { text: title, priority: 1 },
+      { text: preview70, priority: 3 },
+      { text: hint, priority: 4 },
+      { text: last70, priority: 2 }
+    ])
+    assert.equal(dropped4Only, `${title} · ${preview70} · ${last70}`)
+    assert.equal(dropped4Only.length, 226)
+
+    // Within same priority, drops from the last segment first
+    const samePrio = fitStatusBarTooltip([
+      { text: 'Title', priority: 1 },
+      { text: 'A'.repeat(120), priority: 4 },
+      { text: 'B'.repeat(140), priority: 4 }
+    ])
+    // Title (5) + ' · ' (3) + A*120 (120) = 128 <= 256 after dropping second P4 segment
+    assert.equal(samePrio, `Title · ${'A'.repeat(120)}`)
+
+    // Drop priority 2 (Last) when title + Last still > 256, keeping title intact
+    const longTitle = 'T'.repeat(150)
+    const longLast = 'L'.repeat(120)
+    const droppedLast = fitStatusBarTooltip([
+      { text: longTitle, priority: 1 },
+      { text: 'P'.repeat(40), priority: 3 },
+      { text: 'H'.repeat(40), priority: 4 },
+      { text: longLast, priority: 2 }
+    ])
+    assert.equal(droppedLast, longTitle)
+    assert.equal(droppedLast.length, 150)
+  })
+
+  test('fitStatusBarUpdate enforces exact boundaries (256 / 64) and grapheme-safe truncation with "…" without lone surrogates', () => {
+    // Exact boundaries: 64-char text and 256-char tooltip pass through untouched
+    const exactText = 'x'.repeat(STATUS_BAR_TEXT_MAX_LENGTH)
+    const exactTooltip = 'y'.repeat(STATUS_BAR_TOOLTIP_MAX_LENGTH)
+    const exactRes = fitStatusBarUpdate({
+      id: 'count',
+      icon: 'edit',
+      text: exactText,
+      tone: 'neutral',
+      tooltipSegments: [{ text: exactTooltip, priority: 1 }]
+    })
+    assert.equal(exactRes.text, exactText)
+    assert.equal(exactRes.text.length, 64)
+    assert.equal(exactRes.tooltip, exactTooltip)
+    assert.equal(exactRes.tooltip.length, 256)
+
+    // Over-boundary ASCII: 65-char text -> 63 + '…' (64); 257-char title -> 255 + '…' (256)
+    const overRes = fitStatusBarUpdate({
+      id: 'park',
+      icon: 'download',
+      text: 'x'.repeat(65),
+      tone: 'warning',
+      tooltipSegments: [{ text: 'y'.repeat(257), priority: 1 }]
+    })
+    assert.equal(overRes.text, `${'x'.repeat(63)}…`)
+    assert.equal(overRes.text.length, 64)
+    assert.equal(overRes.tooltip, `${'y'.repeat(255)}…`)
+    assert.equal(overRes.tooltip.length, 256)
+
+    // 4-byte emoji ('😀' = 2 UTF-16 units) and ZWJ ('👩‍💻' = 5 UTF-16 units) & combining ('e\u0301' = 2 UTF-16 units)
+    const emojiText = `${'a'.repeat(62)}😀x` // length 65 -> max 63 before '…' -> must step back to 62 + '…' (63)
+    const emojiTitle = `${'😀'.repeat(130)}` // length 260 -> max 255 before '…' -> 127 * 2 = 254 + '…' (255)
+    const emojiRes = fitStatusBarUpdate({
+      id: 'copy',
+      icon: 'copy',
+      text: emojiText,
+      tone: 'success',
+      tooltipSegments: [{ text: emojiTitle, priority: 1 }]
+    })
+    assert.equal(emojiRes.text, `${'a'.repeat(62)}…`)
+    assert.ok(emojiRes.text.length <= STATUS_BAR_TEXT_MAX_LENGTH)
+    assert.equal(hasLoneSurrogate(emojiRes.text), false)
+    assert.equal(emojiRes.tooltip, `${'😀'.repeat(127)}…`)
+    assert.ok(emojiRes.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LENGTH)
+    assert.equal(hasLoneSurrogate(emojiRes.tooltip), false)
+
+    // ZWJ cluster at boundary never split
+    for (let pad = 60; pad <= 63; pad += 1) {
+      const clamped = clampTextWithEllipsis(`${'a'.repeat(pad)}👩‍💻z`, STATUS_BAR_TEXT_MAX_LENGTH)
+      assert.ok(clamped.length <= STATUS_BAR_TEXT_MAX_LENGTH)
+      assert.equal(clamped.endsWith('…'), true)
+      assert.equal(hasLoneSurrogate(clamped), false)
+      assert.equal(clamped.includes('👩'), false)
+    }
+
+    // Combining accent at 256 boundary never split into bare 'e'
+    const combTitle = `${'a'.repeat(254)}e\u0301z`
+    const combTooltip = fitStatusBarTooltip([{ text: combTitle, priority: 1 }])
+    assert.equal(combTooltip, `${'a'.repeat(254)}…`)
+    assert.equal(combTooltip.length, 255)
+    assert.equal(hasLoneSurrogate(combTooltip), false)
+  })
+
+  test('fitStatusBarTooltipTitleOnly & fitStatusBarTitleOnlyUpdate return fitted title-only payload for 1x retry', () => {
+    const input = {
+      id: 'count' as const,
+      icon: 'info' as const,
+      text: "Can't open",
+      tone: 'warning' as const,
+      tooltipSegments: [
+        { text: '3 drafts parked', priority: 1 as const },
+        { text: 'Latest: hello world', priority: 3 as const },
+        { text: 'Last 14:10: Panel did not open.', priority: 2 as const }
+      ]
+    }
+    const titleOnly = fitStatusBarTitleOnlyUpdate(input)
+    assert.deepEqual(titleOnly, {
+      id: 'count',
+      icon: 'info',
+      text: "Can't open",
+      tone: 'warning',
+      tooltip: '3 drafts parked'
+    })
+
+    // Oversized title still truncates grapheme-safely <= 256 and strips newlines
+    const longTitleOnly = fitStatusBarTooltipTitleOnly([
+      { text: `Line1\n${'😀'.repeat(130)}`, priority: 1 },
+      { text: 'Last 14:10: ignored', priority: 2 }
+    ])
+    assert.ok(longTitleOnly.length <= STATUS_BAR_TOOLTIP_MAX_LENGTH)
+    assert.equal(/[\r\n]/.test(longTitleOnly), false)
+    assert.equal(hasLoneSurrogate(longTitleOnly), false)
+    assert.equal(longTitleOnly.endsWith('…'), true)
   })
 })
