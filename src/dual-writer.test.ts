@@ -20,7 +20,10 @@ import {
 } from 'orca/testing'
 import {
   AUTO_SAVE_DEBOUNCE_MS,
+  UPLOAD_RATE_LIMIT_WINDOW_MS,
+  bytesToBase64,
   createPanelController,
+  type GenerateThumbFn,
   type PanelController
 } from './panel/controller'
 import {
@@ -39,6 +42,9 @@ import {
   type WorkerDeps
 } from './worker'
 import {
+  IMAGE_WRITE_CHUNK_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_THUMB_BYTES,
   STATUS_BAR_TEXT_MAX_LENGTH,
   STATUS_BAR_TOOLTIP_MAX_LENGTH,
   STATUS_BAR_VALID_ICON_SET,
@@ -48,6 +54,13 @@ import {
   isInboxKey,
   type DraftsData
 } from './model'
+import { computeSha256 } from './image-store'
+import {
+  ORCA_PANEL_MESSAGE_MAX_BYTES,
+  ORCA_PANEL_RESULT_MAX_BYTES,
+  createStrictPanelBridge,
+  type StrictPanelBridge
+} from './strict-panel-bridge'
 
 function validateStatusBarUpdateParams(params: unknown): void {
   if (typeof params !== 'object' || params === null || Array.isArray(params)) {
@@ -422,6 +435,7 @@ function createControllableExecDouble(initialClipboard = ''): ExecDoubleControll
 
 interface MountedPanelHandle {
   controller: PanelController
+  bridge: StrictPanelBridge
   dispose(): Promise<void>
 }
 
@@ -430,6 +444,7 @@ async function mountPanelOnHost(options: {
   locale: string
   getWorker?: () => TestWorker | null
   panelClock?: ControllableClock
+  generateThumb?: GenerateThumbFn
 }): Promise<MountedPanelHandle> {
   let bridgedStorage!: StorageApi
   const storageBridge = await mountWorker(
@@ -468,10 +483,17 @@ async function mountPanelOnHost(options: {
     }) as PluginBridgeApi['on']
   }
 
-  const controller = createPanelController({
+  const bridge = createStrictPanelBridge({
     storage: bridgedStorage,
     plugin,
+    now: options.panelClock ? options.panelClock.now : () => Date.now()
+  })
+
+  const controller = createPanelController({
+    storage: bridge.storage,
+    plugin: bridge.plugin,
     locale: options.locale,
+    generateThumb: options.generateThumb,
     ...(options.panelClock
       ? {
           now: options.panelClock.now,
@@ -486,6 +508,7 @@ async function mountPanelOnHost(options: {
 
   return {
     controller,
+    bridge,
     async dispose() {
       controller.dispose()
       await flushMicrotasks()
@@ -502,10 +525,13 @@ async function mountSharedPair(options?: {
   initialTime?: number
   panelInitialTime?: number
   mountPanelFirst?: boolean
+  sharedClock?: boolean
+  generateThumb?: GenerateThumbFn
 }): Promise<{
   host: MockHost
   worker: TestWorker
   panel: PanelController
+  bridge: StrictPanelBridge
   exec: ExecDoubleController
   clock: ControllableClock
   panelClock: ControllableClock
@@ -514,7 +540,9 @@ async function mountSharedPair(options?: {
   const locale = options?.locale ?? 'zh-CN'
   const t0 = options?.initialTime ?? Date.now()
   const clock = new ControllableClock(t0)
-  const panelClock = new ControllableClock(options?.panelInitialTime ?? t0)
+  const panelClock = options?.sharedClock
+    ? clock
+    : new ControllableClock(options?.panelInitialTime ?? t0)
   const exec = createControllableExecDouble(options?.clipboard ?? '')
 
   let workerRef: TestWorker | null = null
@@ -550,7 +578,8 @@ async function mountSharedPair(options?: {
       host,
       locale,
       getWorker: () => workerRef,
-      panelClock
+      panelClock,
+      generateThumb: options?.generateThumb
     })
     worker = await mountW()
     workerRef = worker
@@ -561,7 +590,8 @@ async function mountSharedPair(options?: {
       host,
       locale,
       getWorker: () => workerRef,
-      panelClock
+      panelClock,
+      generateThumb: options?.generateThumb
     })
   }
 
@@ -572,6 +602,7 @@ async function mountSharedPair(options?: {
     host,
     worker,
     panel: panelHandle.controller,
+    bridge: panelHandle.bridge,
     exec,
     clock,
     panelClock,
@@ -1576,5 +1607,132 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
     await panelB.dispose()
     await panelA.dispose()
     await worker.deactivate()
+  })
+
+  test('X2-E2E: 200 KiB & 10 MiB upload + readback + 44 KiB thumb + concurrent autosave through strict bridge to real worker & disk store', async () => {
+    function makePngBytes(size: number, seed: number): Uint8Array {
+      const buf = new Uint8Array(Math.max(32, size))
+      buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
+      // Write IHDR width/height at offsets 16..23
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+      view.setUint32(16, 1920, false)
+      view.setUint32(20, 1080, false)
+      for (let i = 24; i < buf.byteLength; i += 1) {
+        buf[i] = (seed + i) & 0xff
+      }
+      return buf
+    }
+
+    const thumb44k = new Uint8Array(MAX_THUMB_BYTES)
+    thumb44k.set([0xff, 0xd8, 0xff, 0xe0], 0)
+    thumb44k.fill(0x6b, 4)
+
+    const pair = await mountSharedPair({
+      locale: 'en',
+      initialTime: 1_760_000_000_000,
+      sharedClock: true,
+      generateThumb: async () => bytesToBase64(thumb44k)
+    })
+
+    // 1) 200 KiB PNG upload -> real worker imageStore -> thumbWrite (44 KiB) -> park -> readback via second cold panel
+    const png200k = makePngBytes(200 * 1024, 0x19)
+    const sha200k = computeSha256(png200k)
+    await pair.panel.addImagesToComposer([
+      { bytes: png200k, mime: 'image/png', w: 1920, h: 1080 }
+    ])
+    await pair.panel.settled()
+
+    assert.equal(pair.panel.getState().composerImages.length, 1)
+    const img200k = pair.panel.getState().composerImages[0]
+    assert.equal(img200k.sha256, sha200k)
+    assert.equal(img200k.bytes, png200k.byteLength)
+
+    await pair.panel.park()
+    await pair.panel.settled()
+    assert.equal(pair.panel.getState().drafts.items.length, 1)
+
+    // Advance past first 10s window before 10 MiB upload
+    await pair.clock.advance(UPLOAD_RATE_LIMIT_WINDOW_MS + 100)
+
+    // 2) Full 10 MiB PNG (~228 chunks of 45 KiB) across sliding windows + concurrent autosave!
+    const png10m = makePngBytes(MAX_IMAGE_BYTES, 0x42)
+    const sha10m = computeSha256(png10m)
+    assert.equal(Math.ceil(MAX_IMAGE_BYTES / IMAGE_WRITE_CHUNK_BYTES), 228)
+
+    let upload10mDone = false
+    const upload10mPromise = pair.panel
+      .addImagesToComposer([{ bytes: png10m, mime: 'image/png', w: 3840, h: 2160 }])
+      .finally(() => {
+        upload10mDone = true
+      })
+    await flushMicrotasks(800)
+
+    // Trigger autosave while 10 MiB upload is in-flight!
+    assert.equal(pair.panel.getState().composerUploadingCount, 1)
+    assert.equal(upload10mDone, false)
+    pair.panel.onComposerChange('Autosaved during 10 MiB real-worker upload')
+    await pair.clock.advance(AUTO_SAVE_DEBOUNCE_MS + 50)
+    assert.equal(pair.panel.getState().composerSaveState, 'saved')
+    assert.equal(pair.bridge.stats.rateLimitHits, 0)
+
+    // Advance shared virtual clock so both throttle windows & worker 60s expiry timer tick together
+    for (let step = 0; step < 10 && !upload10mDone; step += 1) {
+      await flushMicrotasks(800)
+      if (upload10mDone) break
+      await pair.clock.advance(UPLOAD_RATE_LIMIT_WINDOW_MS + 50)
+      await flushMicrotasks(800)
+      if (!upload10mDone) {
+        // Allow real disk I/O on the final chunk to complete
+        await sleep(5)
+      }
+    }
+    await upload10mPromise
+    await pair.panel.settled()
+
+    assert.equal(pair.panel.getState().composerImages.length, 1)
+    const img10m = pair.panel.getState().composerImages[0]
+    assert.equal(img10m.sha256, sha10m)
+    assert.equal(img10m.bytes, MAX_IMAGE_BYTES)
+
+    // 3) Read back BOTH 200 KiB & 10 MiB images on a fresh panel (cold cache) through strict bridge
+    const coldClock = new ControllableClock(pair.clock.now() + UPLOAD_RATE_LIMIT_WINDOW_MS + 100)
+    const coldPanel = await mountPanelOnHost({
+      host: pair.host,
+      locale: 'en',
+      getWorker: () => pair.worker,
+      panelClock: coldClock
+    })
+
+    const read200k = await coldPanel.controller.loadFullImage(img200k.id)
+    assert.ok(read200k)
+    assert.equal(computeSha256(read200k.bytes), sha200k)
+
+    const read10m = await coldPanel.controller.loadFullImage(img10m.id)
+    assert.ok(read10m)
+    assert.equal(read10m.bytes.byteLength, MAX_IMAGE_BYTES)
+    assert.equal(computeSha256(read10m.bytes), sha10m)
+
+    // Verify 44 KiB thumb reads back from real disk store cleanly
+    await coldPanel.controller.loadThumb(img10m.id)
+    await coldPanel.controller.settled()
+    assert.equal(coldPanel.controller.getState().imageAssets[img10m.id]?.status, 'ready')
+
+    // Assert strict Orca 1.4.301 caps across BOTH panels:
+    assert.ok(pair.bridge.stats.maxMessageBytes <= ORCA_PANEL_MESSAGE_MAX_BYTES)
+    assert.ok(pair.bridge.stats.maxResultBytes <= ORCA_PANEL_RESULT_MAX_BYTES)
+    assert.equal(pair.bridge.stats.tooLargeHits, 0)
+    assert.equal(pair.bridge.stats.tooLargeResultHits, 0)
+    assert.equal(pair.bridge.stats.rateLimitHits, 0)
+
+    assert.ok(coldPanel.bridge.stats.maxMessageBytes <= ORCA_PANEL_MESSAGE_MAX_BYTES)
+    assert.ok(coldPanel.bridge.stats.maxResultBytes <= ORCA_PANEL_RESULT_MAX_BYTES)
+    assert.equal(coldPanel.bridge.stats.tooLargeHits, 0)
+    assert.equal(coldPanel.bridge.stats.tooLargeResultHits, 0)
+    assert.equal(coldPanel.bridge.stats.rateLimitHits, 0)
+
+    assertCleanWorker(pair.worker, 'X2-E2E real worker + strict bridge')
+
+    await coldPanel.dispose()
+    await pair.cleanup()
   })
 })

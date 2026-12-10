@@ -109,6 +109,22 @@ function extractImageFiles(dt: DataTransfer | null): File[] {
   return result
 }
 
+const SAFE_ERROR_CODE_REGEX = /^[A-Za-z0-9_.-]{1,64}$/
+
+function extractSafeErrorCode(err: unknown, fallback = 'file_read_error'): string {
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as { code?: unknown; name?: unknown }
+    if (rec.code !== undefined && rec.code !== null) {
+      const code = String(rec.code)
+      if (SAFE_ERROR_CODE_REGEX.test(code)) return code
+    }
+    if (typeof rec.name === 'string' && SAFE_ERROR_CODE_REGEX.test(rec.name)) {
+      return rec.name
+    }
+  }
+  return fallback
+}
+
 async function readIncomingImageFile(file: File): Promise<IncomingImageFile> {
   const buffer = await file.arrayBuffer()
   const bytes = new Uint8Array(buffer)
@@ -365,13 +381,22 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
 
   const handleIncomingFiles = (target: 'composer' | string, files: File[]): void => {
     if (files.length === 0) return
-    void Promise.all(files.map(readIncomingImageFile)).then((incoming) => {
-      if (target === 'composer') {
-        void controller.addImagesToComposer(incoming)
-      } else {
-        void controller.addImagesToDraft(target, incoming)
+    void Promise.all(files.map(readIncomingImageFile)).then(
+      (incoming) => {
+        if (target === 'composer') {
+          void controller.addImagesToComposer(incoming)
+        } else {
+          void controller.addImagesToDraft(target, incoming)
+        }
+      },
+      (err: unknown) => {
+        const code = extractSafeErrorCode(err, 'file_read_error')
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn(`on-deck incoming image read failed: code=${code}`)
+        }
+        controller.reportImageFileReadError(target)
       }
-    })
+    )
   }
 
   const renderThumbsIntoSlot = (

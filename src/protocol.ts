@@ -23,7 +23,7 @@ declare module 'orca' {
     copy: { input: { text: string }; output: { ok: boolean } }
     /** Reports whether the On Deck panel is currently visible (mounted or responding to ping). */
     shown: { input: { visible: boolean }; output: { ok: boolean } }
-    /** Streams chunked image bytes (1 MiB pre-base64) to worker image storage. */
+    /** Streams chunked image bytes (45 KiB pre-base64) to worker image storage. */
     imageWrite: {
       input: {
         uploadId: string
@@ -45,7 +45,7 @@ declare module 'orca' {
         | { ok: true; dataB64: string; done: boolean; mime: ImageMime }
         | { ok: false; reason: ImageReadErrorReason }
     }
-    /** Writes a panel-generated thumbnail (<= 64 KB) for a stored image. */
+    /** Writes a panel-generated thumbnail (<= 44 KiB) for a stored image. */
     thumbWrite: {
       input: { id: string; dataB64: string }
       output: { ok: boolean; reason?: ThumbWriteErrorReason }

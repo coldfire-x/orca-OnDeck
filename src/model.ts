@@ -18,12 +18,13 @@ export const PANEL_SHOWN_WAIT_MS = 1500
 export const MAX_IMAGES_PER_DRAFT = 4
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 export const MAX_IMAGES_TOTAL_BYTES = 300 * 1024 * 1024
-export const MAX_THUMB_BYTES = 64 * 1024
-export const IMAGE_CHUNK_BYTES = 1024 * 1024
+export const MAX_THUMB_BYTES = 44 * 1024
+export const IMAGE_WRITE_CHUNK_BYTES = 45 * 1024
+export const IMAGE_READ_CHUNK_BYTES = 512 * 1024
 export const IMAGE_UPLOAD_TIMEOUT_MS = 60_000
 export const IMAGE_GC_DEBOUNCE_MS = 5_000
 export const IMAGE_GC_GRACE_MS = 10 * 60 * 1000
-export const DRAFTS_BUDGET_BYTES = 240_000
+export const DRAFTS_BUDGET_BYTES = 60_000
 export const STATUS_BAR_TOOLTIP_MAX_LENGTH = 256
 export const STATUS_BAR_TEXT_MAX_LENGTH = 64
 export const STATUS_BAR_TOOLTIP_SEPARATOR = ' · ' as const
@@ -1375,7 +1376,7 @@ export function measureDraftsBytes(drafts: DraftsData): number {
 }
 
 /**
- * Fits `drafts` within `budgetBytes` (default `DRAFTS_BUDGET_BYTES = 240_000`) by
+ * Fits `drafts` within `budgetBytes` (default `DRAFTS_BUDGET_BYTES = 60_000`) by
  * evicting oldest entries from the end of `deleted` without mutating the input.
  * Returns `{ ok: false, bytes }` if `items` alone already exceeds the budget.
  */

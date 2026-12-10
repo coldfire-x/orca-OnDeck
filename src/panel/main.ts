@@ -5,9 +5,14 @@ import { createPanelView } from './view'
 
 declare const orca: OrcaFrameApi
 
-const THUMB_MAX_SIDE_PX = 240
-const THUMB_QUALITIES = [0.78, 0.6, 0.4] as const
+const THUMB_MAX_SIDES_PX = [240, 180, 120, 80] as const
+const THUMB_QUALITIES = [0.78, 0.6, 0.4, 0.25] as const
 const JPEG_DATA_PREFIX = 'data:image/jpeg;base64,'
+
+function estimateBase64Bytes(b64: string): number {
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding)
+}
 
 async function generateThumb(bytes: Uint8Array, mime: ImageMime): Promise<string | null> {
   if (typeof createImageBitmap !== 'function' || typeof document === 'undefined') {
@@ -20,25 +25,28 @@ async function generateThumb(bytes: Uint8Array, mime: ImageMime): Promise<string
     const bitmap = await createImageBitmap(blob)
     try {
       const longest = Math.max(bitmap.width, bitmap.height, 1)
-      const scale = Math.min(1, THUMB_MAX_SIDE_PX / longest)
-      const w = Math.max(1, Math.round(bitmap.width * scale))
-      const h = Math.max(1, Math.round(bitmap.height * scale))
       const canvas = document.createElement('canvas')
-      canvas.width = w
-      canvas.height = h
       const ctx = canvas.getContext('2d')
       if (!ctx) return null
-      ctx.drawImage(bitmap, 0, 0, w, h)
 
-      for (const quality of THUMB_QUALITIES) {
-        const dataUrl = canvas.toDataURL('image/jpeg', quality)
-        if (!dataUrl.startsWith(JPEG_DATA_PREFIX)) {
-          return null
-        }
-        const b64 = dataUrl.slice(JPEG_DATA_PREFIX.length)
-        const estimatedBytes = Math.floor((b64.length * 3) / 4)
-        if (estimatedBytes <= MAX_THUMB_BYTES) {
-          return b64
+      for (const maxSide of THUMB_MAX_SIDES_PX) {
+        const scale = Math.min(1, maxSide / longest)
+        const w = Math.max(1, Math.round(bitmap.width * scale))
+        const h = Math.max(1, Math.round(bitmap.height * scale))
+        canvas.width = w
+        canvas.height = h
+        ctx.clearRect(0, 0, w, h)
+        ctx.drawImage(bitmap, 0, 0, w, h)
+
+        for (const quality of THUMB_QUALITIES) {
+          const dataUrl = canvas.toDataURL('image/jpeg', quality)
+          if (!dataUrl.startsWith(JPEG_DATA_PREFIX)) {
+            return null
+          }
+          const b64 = dataUrl.slice(JPEG_DATA_PREFIX.length)
+          if (estimateBase64Bytes(b64) <= MAX_THUMB_BYTES) {
+            return b64
+          }
         }
       }
       return null

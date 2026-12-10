@@ -611,6 +611,42 @@ describe('On Deck v0.3 HTML panel W5 DOM view (H-08, H-09, H-11, H-13, paste/dro
       assert.equal(imageWrites, 1)
       assert.equal(controller.getState().composerImages.length, 1)
 
+      // 3. Failing file.arrayBuffer() on paste -> caught cleanly (no unhandled rejection), logs code-only, surfaces imageSaveFailed notice
+      const warnings: string[] = []
+      const origWarn = console.warn
+      console.warn = (...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '))
+      }
+      try {
+        const brokenFile = {
+          type: 'image/png',
+          name: 'SECRET_FILENAME_SHOULD_NOT_LEAK.png',
+          async arrayBuffer() {
+            const err = new Error('cannot read /Users/secret/file.png') as Error & { code?: string }
+            err.code = 'NotReadableError'
+            throw err
+          }
+        }
+        const brokenPasteEvt = {
+          type: 'paste',
+          defaultPrevented: false,
+          clipboardData: { files: [brokenFile], items: [] }
+        }
+        composerInput.dispatchEvent(brokenPasteEvt)
+        assert.equal(brokenPasteEvt.defaultPrevented, true)
+        await new Promise((r) => setTimeout(r, 15))
+        await controller.settled()
+
+        assert.equal(controller.getState().composerNotice?.kind, 'imageSaveFailed')
+        assert.equal(controller.getState().composerNotice?.tone, 'danger')
+        const joined = warnings.join('\n')
+        assert.match(joined, /on-deck incoming image read failed: code=NotReadableError/)
+        assert.equal(joined.includes('SECRET_FILENAME_SHOULD_NOT_LEAK'), false)
+        assert.equal(joined.includes('/Users/secret/'), false)
+      } finally {
+        console.warn = origWarn
+      }
+
       await cleanup()
     })
   })

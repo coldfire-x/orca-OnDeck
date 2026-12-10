@@ -7,8 +7,8 @@ import * as nodeFsPromises from 'node:fs/promises'
 // @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
 import * as nodePath from 'node:path'
 import {
-  IMAGE_CHUNK_BYTES,
   IMAGE_GC_GRACE_MS,
+  IMAGE_READ_CHUNK_BYTES,
   IMAGE_UPLOAD_TIMEOUT_MS,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_TOTAL_BYTES,
@@ -167,6 +167,11 @@ export interface ImageStoreFsOps {
   open(path: string, flags: string): Promise<NodeFileHandle>
 }
 
+export interface ImageStoreFsErrorInfo {
+  op: 'imageWrite' | 'imageRead' | 'thumbWrite'
+  code: string
+}
+
 export interface ImageStoreOptions {
   dir: string
   now?: () => number
@@ -182,6 +187,7 @@ export interface ImageStoreOptions {
   gcGraceMs?: number
   unlinkFile?: (filePath: string) => Promise<void>
   fsOps?: Partial<ImageStoreFsOps>
+  onError?: (info: ImageStoreFsErrorInfo) => void
 }
 
 export interface ImageStore {
@@ -338,6 +344,21 @@ function isEnoent(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'ENOENT'
 }
 
+const SAFE_ERROR_CODE_REGEX = /^[A-Za-z0-9_.-]{1,64}$/
+
+function extractSafeErrorCode(err: unknown, fallback: string): string {
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const raw = (err as { code?: unknown }).code
+    if (raw !== undefined && raw !== null) {
+      const code = String(raw)
+      if (SAFE_ERROR_CODE_REGEX.test(code)) {
+        return code
+      }
+    }
+  }
+  return fallback
+}
+
 export function createImageStore(options: ImageStoreOptions): ImageStore {
   if (typeof options.dir !== 'string' || options.dir.trim().length === 0) {
     throw new Error('invalid_images_dir')
@@ -364,10 +385,11 @@ export function createImageStore(options: ImageStoreOptions): ImageStore {
   const maxImageBytes = options.maxImageBytes ?? MAX_IMAGE_BYTES
   const maxTotalBytes = options.maxTotalBytes ?? MAX_IMAGES_TOTAL_BYTES
   const maxThumbBytes = options.maxThumbBytes ?? MAX_THUMB_BYTES
-  const chunkBytes = options.chunkBytes ?? IMAGE_CHUNK_BYTES
+  const chunkBytes = options.chunkBytes ?? IMAGE_READ_CHUNK_BYTES
   const uploadTimeoutMs = options.uploadTimeoutMs ?? IMAGE_UPLOAD_TIMEOUT_MS
   const gcGraceMs = options.gcGraceMs ?? IMAGE_GC_GRACE_MS
   const unlinkFile = options.unlinkFile ?? fs.unlink
+  const onError = options.onError
 
   const uploads = new Map<string, PendingUpload>()
   let writeChain: Promise<void> = Promise.resolve()
@@ -500,7 +522,8 @@ export function createImageStore(options: ImageStoreOptions): ImageStore {
       let currentTotal: number
       try {
         currentTotal = await measureFolderBytes()
-      } catch {
+      } catch (err) {
+        onError?.({ op: 'imageWrite', code: extractSafeErrorCode(err, 'stat_failed') })
         return { ok: false, reason: 'write_failed' }
       }
 
@@ -513,7 +536,8 @@ export function createImageStore(options: ImageStoreOptions): ImageStore {
         let candidate: string
         try {
           candidate = nextIdCandidate()
-        } catch {
+        } catch (err) {
+          onError?.({ op: 'imageWrite', code: extractSafeErrorCode(err, 'id_failed') })
           return { ok: false, reason: 'write_failed' }
         }
         const existing = await findImageFile(candidate)
@@ -529,7 +553,8 @@ export function createImageStore(options: ImageStoreOptions): ImageStore {
       const ext = mimeToExt(mime)
       try {
         await writeFileAtomic(`${id}.${ext}`, buf)
-      } catch {
+      } catch (err) {
+        onError?.({ op: 'imageWrite', code: extractSafeErrorCode(err, 'write_failed') })
         return { ok: false, reason: 'write_failed' }
       }
 
@@ -666,7 +691,10 @@ export function createImageStore(options: ImageStoreOptions): ImageStore {
         done,
         mime
       }
-    } catch {
+    } catch (err) {
+      if (!isEnoent(err)) {
+        onError?.({ op: 'imageRead', code: extractSafeErrorCode(err, 'read_failed') })
+      }
       return { ok: false, reason: 'missing' }
     } finally {
       if (fh) {
@@ -724,7 +752,8 @@ export function createImageStore(options: ImageStoreOptions): ImageStore {
     try {
       await writeFileAtomic(`${input.id}.thumb.jpg`, buf)
       return { ok: true }
-    } catch {
+    } catch (err) {
+      onError?.({ op: 'thumbWrite', code: extractSafeErrorCode(err, 'write_failed') })
       return { ok: false, reason: 'write_failed' }
     }
   }

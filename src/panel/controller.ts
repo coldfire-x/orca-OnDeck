@@ -3,7 +3,7 @@ import '../protocol'
 import { getMessages, type DraftActionKey, type Messages } from '../i18n'
 import {
   COPY_PREVIEW_CHARS,
-  IMAGE_CHUNK_BYTES,
+  IMAGE_WRITE_CHUNK_BYTES,
   MAX_DRAFT_LENGTH,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_PER_DRAFT,
@@ -55,6 +55,12 @@ export const STEP_COPY_NEXT_NOTICE_MS = 6000
 export const IMAGE_WARN_NOTICE_MS = 8000
 export const DUPLICATE_IMAGE_NOTICE_MS = 4000
 export const IMAGE_REMOVED_NOTICE_MS = 5000
+export const UPLOAD_RATE_LIMIT_MAX = 100
+export const UPLOAD_RATE_LIMIT_WINDOW_MS = 10_000
+export const RATE_LIMIT_MAX_RETRIES = 5
+export const RATE_LIMIT_DEFAULT_RETRY_MS = 1000
+export const RATE_LIMIT_MIN_RETRY_MS = 100
+export const RATE_LIMIT_MAX_RETRY_MS = 11_000
 
 export type TimerHandle = unknown
 
@@ -197,6 +203,7 @@ export interface PanelController {
   setComposerImages(images: readonly DraftImage[]): void
   addImagesToComposer(files: readonly IncomingImageFile[]): Promise<void>
   addImagesToDraft(draftId: string, files: readonly IncomingImageFile[]): Promise<void>
+  reportImageFileReadError(target: 'composer' | string): void
   removeComposerImage(imageId: string): Promise<void>
   removeDraftImage(draftId: string, imageId: string): Promise<void>
   loadThumb(id: string): Promise<void>
@@ -464,6 +471,77 @@ function cloneImageList(images?: readonly DraftImage[]): DraftImage[] {
   return images.slice(0, MAX_IMAGES_PER_DRAFT).map(cloneImage)
 }
 
+const SAFE_ERROR_CODE_REGEX = /^[A-Za-z0-9_.-]{1,64}$/
+
+function sanitizeErrorCode(value: unknown): string | null {
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  const str = String(value)
+  return SAFE_ERROR_CODE_REGEX.test(str) ? str : null
+}
+
+function extractPanelErrorCode(err: unknown, fallback = 'unknown_error'): string {
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as {
+      code?: unknown
+      message?: unknown
+      error?: { code?: unknown; message?: unknown }
+      cause?: { code?: unknown; message?: unknown }
+    }
+    const direct =
+      sanitizeErrorCode(rec.code) ??
+      sanitizeErrorCode(rec.error?.code) ??
+      sanitizeErrorCode(rec.cause?.code)
+    if (direct) return direct
+
+    const msg =
+      typeof rec.message === 'string'
+        ? rec.message
+        : typeof rec.error?.message === 'string'
+          ? rec.error.message
+          : typeof rec.cause?.message === 'string'
+            ? rec.cause.message
+            : ''
+    if (/\brate_limited\b/i.test(msg)) return 'rate_limited'
+    if (/\btoo_large\b/i.test(msg)) return 'too_large'
+    if (/\binvalid_params\b/i.test(msg)) return 'invalid_params'
+    if (/\bunknown_method\b/i.test(msg)) return 'unknown_method'
+    if (/\bunavailable\b/i.test(msg)) return 'unavailable'
+  } else if (typeof err === 'string') {
+    if (/\brate_limited\b/i.test(err)) return 'rate_limited'
+    if (/\btoo_large\b/i.test(err)) return 'too_large'
+  }
+  return fallback
+}
+
+function getRateLimitRetryMs(err: unknown): number | null {
+  if (extractPanelErrorCode(err, '') !== 'rate_limited') {
+    return null
+  }
+  let candidate: unknown
+  if (typeof err === 'object' && err !== null) {
+    const rec = err as {
+      retryAfterMs?: unknown
+      error?: { retryAfterMs?: unknown }
+      cause?: { retryAfterMs?: unknown }
+      details?: { retryAfterMs?: unknown }
+    }
+    candidate =
+      rec.retryAfterMs ??
+      rec.error?.retryAfterMs ??
+      rec.cause?.retryAfterMs ??
+      rec.details?.retryAfterMs
+  }
+  const raw = Number(candidate)
+  const base = Number.isFinite(raw) && raw > 0 ? raw : RATE_LIMIT_DEFAULT_RETRY_MS
+  return Math.min(Math.max(base, RATE_LIMIT_MIN_RETRY_MS), RATE_LIMIT_MAX_RETRY_MS)
+}
+
+function warnLog(message: string): void {
+  if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+    console.warn(message)
+  }
+}
+
 interface ImageRemoveUndo {
   draftId: string
   image: DraftImage
@@ -518,6 +596,9 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
   let draftsLockChain: Promise<void> = Promise.resolve()
   const pendingOps = new Set<Promise<unknown>>()
   const subscriptions: Disposable[] = []
+  const activeSleeps = new Set<{ handle: TimerHandle; resolve: (ok: boolean) => void }>()
+  const uploadTimestamps: number[] = []
+  let uploadSlotChain: Promise<void> = Promise.resolve()
 
   const fullImageCache = new Map<string, LoadedFullImage>()
   const loadingFullImages = new Map<string, Promise<LoadedFullImage | null>>()
@@ -615,6 +696,61 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
       cancelTimer(handle)
     }
     cardNoticeTimers.clear()
+  }
+
+  const sleepMs = (ms: number): Promise<boolean> => {
+    if (disposed) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      const entry: { handle: TimerHandle; resolve: (ok: boolean) => void } = {
+        handle: null,
+        resolve
+      }
+      entry.handle = scheduleTimer(() => {
+        activeSleeps.delete(entry)
+        resolve(!disposed)
+      }, Math.max(0, ms))
+      activeSleeps.add(entry)
+    })
+  }
+
+  const cancelAllSleeps = (): void => {
+    const entries = [...activeSleeps]
+    activeSleeps.clear()
+    for (const entry of entries) {
+      cancelTimer(entry.handle)
+      entry.resolve(false)
+    }
+  }
+
+  const acquireUploadSlot = (): Promise<boolean> => {
+    const task = async (): Promise<boolean> => {
+      while (!disposed) {
+        const nowTs = clockNow()
+        const cutoff = nowTs - UPLOAD_RATE_LIMIT_WINDOW_MS
+        while (uploadTimestamps.length > 0 && uploadTimestamps[0] <= cutoff) {
+          uploadTimestamps.shift()
+        }
+        if (uploadTimestamps.length < UPLOAD_RATE_LIMIT_MAX) {
+          uploadTimestamps.push(nowTs)
+          return true
+        }
+        const waitMs = Math.max(
+          1,
+          uploadTimestamps[0] + UPLOAD_RATE_LIMIT_WINDOW_MS - nowTs + 1
+        )
+        const slept = await sleepMs(waitMs)
+        if (!slept || disposed) {
+          return false
+        }
+      }
+      return false
+    }
+    const next = uploadSlotChain.then(task, task)
+    uploadSlotChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
   }
 
   const setNotice = (notice: NoticeState | null, autoDismissMs?: number): void => {
@@ -836,8 +972,11 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     try {
       await storage.set(STORAGE_KEY_COMPOSE, payload)
       return true
-    } catch {
+    } catch (err) {
       lastWrittenComposeJson = null
+      warnLog(
+        `on-deck storage.set failed: key=${STORAGE_KEY_COMPOSE} code=${extractPanelErrorCode(err, 'write_error')}`
+      )
       return false
     }
   }
@@ -849,8 +988,11 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     try {
       await storage.set(STORAGE_KEY_DRAFTS, payload)
       return true
-    } catch {
+    } catch (err) {
       lastWrittenDraftsJson = null
+      warnLog(
+        `on-deck storage.set failed: key=${STORAGE_KEY_DRAFTS} code=${extractPanelErrorCode(err, 'write_error')}`
+      )
       return false
     }
   }
@@ -861,7 +1003,7 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     | { status: 'writeError' }
 
   /**
-   * Enforces the 240,000-byte `DRAFTS_BUDGET_BYTES` cap before EVERY `drafts` write
+   * Enforces the 60,000-byte `DRAFTS_BUDGET_BYTES` cap before EVERY `drafts` write
    * by evicting oldest `deleted` entries when needed. Never writes an over-budget payload.
    */
   const writeDraftsWithBudget = async (data: DraftsData): Promise<BudgetWriteResult> => {
@@ -928,27 +1070,55 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
       let totalLength = 0
       let mime: ImageMime = 'image/png'
 
-      try {
-        while (true) {
+      while (true) {
+        if (disposed) return null
+        let res:
+          | { ok: true; dataB64: string; done: boolean; mime: ImageMime }
+          | { ok: false; reason: string }
+          | undefined
+        let succeeded = false
+        for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt += 1) {
           if (disposed) return null
-          const res = await plugin.request('imageRead', { id, kind: 'full', offset })
-          if (disposed) return null
-          if (!res || res.ok !== true) {
+          try {
+            res = await plugin.request('imageRead', { id, kind: 'full', offset })
+            succeeded = true
+            break
+          } catch (err) {
+            const retryMs = getRateLimitRetryMs(err)
+            if (retryMs !== null && attempt < RATE_LIMIT_MAX_RETRIES) {
+              const slept = await sleepMs(retryMs)
+              if (!slept || disposed) return null
+              continue
+            }
+            const code = extractPanelErrorCode(err, 'request_error')
+            warnLog(`on-deck imageRead failed: code=${code} kind=full offset=${offset}`)
             return null
           }
-          mime = res.mime
-          const chunk = base64ToBytes(res.dataB64)
-          if (chunk.byteLength > 0) {
-            chunks.push(chunk)
-            totalLength += chunk.byteLength
-            offset += chunk.byteLength
-          }
-          if (res.done || chunk.byteLength === 0) {
-            break
-          }
         }
-      } catch {
-        return null
+        if (!succeeded || disposed) return null
+        if (!res || res.ok !== true) {
+          const reason =
+            res && 'reason' in res ? sanitizeErrorCode(res.reason) ?? 'read_failed' : 'read_failed'
+          warnLog(`on-deck imageRead failed: reason=${reason} kind=full offset=${offset}`)
+          return null
+        }
+        mime = res.mime
+        let chunk: Uint8Array
+        try {
+          chunk = base64ToBytes(res.dataB64)
+        } catch (err) {
+          const code = extractPanelErrorCode(err, 'decode_error')
+          warnLog(`on-deck imageRead failed: code=${code} kind=full offset=${offset}`)
+          return null
+        }
+        if (chunk.byteLength > 0) {
+          chunks.push(chunk)
+          totalLength += chunk.byteLength
+          offset += chunk.byteLength
+        }
+        if (res.done || chunk.byteLength === 0) {
+          break
+        }
       }
 
       const merged = new Uint8Array(totalLength)
@@ -970,6 +1140,32 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     return trackOp(promise)
   }
 
+  const uploadThumbWithRetry = async (id: string, dataB64: string): Promise<void> => {
+    for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt += 1) {
+      if (disposed) return
+      try {
+        const res = await plugin.request('thumbWrite', { id, dataB64 })
+        if (disposed) return
+        if (!res || res.ok !== true) {
+          const reason =
+            res && 'reason' in res ? sanitizeErrorCode(res.reason) ?? 'write_failed' : 'write_failed'
+          warnLog(`on-deck thumbWrite failed: reason=${reason}`)
+        }
+        return
+      } catch (err) {
+        const retryMs = getRateLimitRetryMs(err)
+        if (retryMs !== null && attempt < RATE_LIMIT_MAX_RETRIES) {
+          const slept = await sleepMs(retryMs)
+          if (!slept || disposed) return
+          continue
+        }
+        const code = extractPanelErrorCode(err, 'request_error')
+        warnLog(`on-deck thumbWrite failed: code=${code}`)
+        return
+      }
+    }
+  }
+
   const generateAndUploadThumb = (id: string, bytes: Uint8Array, mime: ImageMime): void => {
     const generateThumb = deps.generateThumb
     if (!generateThumb) return
@@ -982,9 +1178,10 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
           status: 'ready',
           thumbUrl: `data:image/jpeg;base64,${thumbB64}`
         })
-        await plugin.request('thumbWrite', { id, dataB64: thumbB64 })
-      } catch {
-        // Ignore thumbnail generation/upload errors; full image still works.
+        await uploadThumbWithRetry(id, thumbB64)
+      } catch (err) {
+        const code = extractPanelErrorCode(err, 'thumb_generate_error')
+        warnLog(`on-deck thumbWrite failed: code=${code}`)
       }
     })()
     trackOp(run)
@@ -1004,18 +1201,30 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     setImageAsset(id, { status: 'loading' })
 
     const promise = (async () => {
-      try {
-        const thumbRes = await plugin.request('imageRead', { id, kind: 'thumb', offset: 0 })
+      for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt += 1) {
         if (disposed) return
-        if (thumbRes && thumbRes.ok === true && thumbRes.dataB64.length > 0) {
-          setImageAsset(id, {
-            status: 'ready',
-            thumbUrl: `data:${thumbRes.mime};base64,${thumbRes.dataB64}`
-          })
-          return
+        try {
+          const thumbRes = await plugin.request('imageRead', { id, kind: 'thumb', offset: 0 })
+          if (disposed) return
+          if (thumbRes && thumbRes.ok === true && thumbRes.dataB64.length > 0) {
+            setImageAsset(id, {
+              status: 'ready',
+              thumbUrl: `data:${thumbRes.mime};base64,${thumbRes.dataB64}`
+            })
+            return
+          }
+          break
+        } catch (err) {
+          const retryMs = getRateLimitRetryMs(err)
+          if (retryMs !== null && attempt < RATE_LIMIT_MAX_RETRIES) {
+            const slept = await sleepMs(retryMs)
+            if (!slept || disposed) return
+            continue
+          }
+          const code = extractPanelErrorCode(err, 'request_error')
+          warnLog(`on-deck imageRead failed: code=${code} kind=thumb offset=0`)
+          break
         }
-      } catch {
-        // Fall through to full image read
       }
 
       if (disposed) return
@@ -1041,9 +1250,7 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
           status: 'ready',
           thumbUrl: `data:image/jpeg;base64,${thumbB64}`
         })
-        trackOp(
-          Promise.resolve(plugin.request('thumbWrite', { id, dataB64: thumbB64 })).catch(() => {})
-        )
+        trackOp(uploadThumbWithRetry(id, thumbB64))
         return
       }
 
@@ -1073,39 +1280,69 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
   > => {
     const uploadId = `u-${getNow()}-${++uploadSeq}`
     const totalBytes = file.bytes.byteLength
-    const chunkCount = Math.max(1, Math.ceil(totalBytes / IMAGE_CHUNK_BYTES))
+    const chunkCount = Math.max(1, Math.ceil(totalBytes / IMAGE_WRITE_CHUNK_BYTES))
 
     for (let seq = 0; seq < chunkCount; seq += 1) {
       if (disposed) {
         return { ok: false, notice: { kind: 'imageSaveFailed', tone: 'danger' } }
       }
-      const start = seq * IMAGE_CHUNK_BYTES
-      const end = Math.min(start + IMAGE_CHUNK_BYTES, totalBytes)
+      const start = seq * IMAGE_WRITE_CHUNK_BYTES
+      const end = Math.min(start + IMAGE_WRITE_CHUNK_BYTES, totalBytes)
       const slice = file.bytes.subarray(start, end)
       const last = seq === chunkCount - 1
+      const dataB64 = bytesToBase64(slice)
 
       let res:
         | { ok: true; image?: DraftImage }
         | { ok: false; reason: string; bytes?: number }
-      try {
-        res = await plugin.request('imageWrite', {
-          uploadId,
-          seq,
-          dataB64: bytesToBase64(slice),
-          last,
-          mime: file.mime,
-          w: file.w,
-          h: file.h
-        })
-      } catch {
-        return {
-          ok: false,
-          notice: { kind: 'imageSaveFailed', tone: 'danger' }
+        | undefined
+      let sent = false
+
+      for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt += 1) {
+        const slotOk = await acquireUploadSlot()
+        if (!slotOk || disposed) {
+          return { ok: false, notice: { kind: 'imageSaveFailed', tone: 'danger' } }
+        }
+        try {
+          res = await plugin.request('imageWrite', {
+            uploadId,
+            seq,
+            dataB64,
+            last,
+            mime: file.mime,
+            w: file.w,
+            h: file.h
+          })
+          sent = true
+          break
+        } catch (err) {
+          const retryMs = getRateLimitRetryMs(err)
+          if (retryMs !== null && attempt < RATE_LIMIT_MAX_RETRIES) {
+            const slept = await sleepMs(retryMs)
+            if (!slept || disposed) {
+              return { ok: false, notice: { kind: 'imageSaveFailed', tone: 'danger' } }
+            }
+            continue
+          }
+          const code = extractPanelErrorCode(err, 'request_error')
+          warnLog(
+            `on-deck imageWrite request failed: code=${code} seq=${seq} rawBytes=${slice.byteLength}`
+          )
+          return {
+            ok: false,
+            notice: { kind: 'imageSaveFailed', tone: 'danger' }
+          }
         }
       }
 
+      if (!sent || disposed) {
+        return { ok: false, notice: { kind: 'imageSaveFailed', tone: 'danger' } }
+      }
+
       if (!res || res.ok !== true) {
-        const reason = res && 'reason' in res ? res.reason : 'write_failed'
+        const reason =
+          res && 'reason' in res ? sanitizeErrorCode(res.reason) ?? 'write_failed' : 'write_failed'
+        warnLog(`on-deck imageWrite rejected: reason=${reason} seq=${seq}`)
         if (reason === 'too_big') {
           return {
             ok: false,
@@ -2321,6 +2558,15 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
       return trackOp(run)
     },
 
+    reportImageFileReadError(target: 'composer' | string): void {
+      if (disposed || state.loadState !== 'ready') return
+      if (target === 'composer') {
+        setComposerNotice({ kind: 'imageSaveFailed', tone: 'danger' })
+      } else {
+        setCardNotice(target, { kind: 'imageSaveFailed', tone: 'danger' })
+      }
+    },
+
     removeComposerImage(imageId: string): Promise<void> {
       if (disposed || state.loadState !== 'ready') return Promise.resolve()
       const idx = state.composerImages.findIndex((img) => img.id === imageId)
@@ -3087,6 +3333,7 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
       const flushNow = clockNow()
 
       disposed = true
+      cancelAllSleeps()
       composerDirty = false
       editDirty = false
       listeners.clear()

@@ -8,9 +8,10 @@ import * as nodeOs from 'node:os'
 import * as nodePath from 'node:path'
 import { assert, describe, test } from 'orca/testing'
 import {
-  IMAGE_CHUNK_BYTES,
   IMAGE_GC_GRACE_MS,
+  IMAGE_READ_CHUNK_BYTES,
   IMAGE_UPLOAD_TIMEOUT_MS,
+  IMAGE_WRITE_CHUNK_BYTES,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_TOTAL_BYTES,
   MAX_THUMB_BYTES,
@@ -38,6 +39,7 @@ interface NodeBufferStatic {
 }
 
 interface NodeFsPromises {
+  mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
   mkdtemp(prefix: string): Promise<string>
   rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
   readdir(path: string): Promise<string[]>
@@ -211,16 +213,16 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
       })
 
       try {
-        const totalBytes = Math.floor(2.5 * 1024 * 1024)
+        const totalBytes = Math.floor(2.5 * IMAGE_WRITE_CHUNK_BYTES)
         const png = makePngBuffer(totalBytes, 1920, 1080, 0x5c)
         // Make each chunk distinct so ordering bugs are guaranteed to fail byte comparison.
-        png[IMAGE_CHUNK_BYTES] = 0xaa
-        png[IMAGE_CHUNK_BYTES * 2] = 0xbb
+        png[IMAGE_WRITE_CHUNK_BYTES] = 0xaa
+        png[IMAGE_WRITE_CHUNK_BYTES * 2] = 0xbb
         const expectedSha = computeSha256(png)
 
-        const c0 = png.subarray(0, IMAGE_CHUNK_BYTES)
-        const c1 = png.subarray(IMAGE_CHUNK_BYTES, IMAGE_CHUNK_BYTES * 2)
-        const c2 = png.subarray(IMAGE_CHUNK_BYTES * 2)
+        const c0 = png.subarray(0, IMAGE_WRITE_CHUNK_BYTES)
+        const c1 = png.subarray(IMAGE_WRITE_CHUNK_BYTES, IMAGE_WRITE_CHUNK_BYTES * 2)
+        const c2 = png.subarray(IMAGE_WRITE_CHUNK_BYTES * 2)
 
         const r0 = await store.handleImageWrite({
           uploadId: 'up-25mb',
@@ -472,7 +474,7 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
     })
   })
 
-  test('W3-13 & S3-03: path traversal & invalid IDs rejected before disk access; chunked imageRead and thumbWrite (60 KB ok / 70 KB rejected)', async () => {
+  test('W3-13 & S3-03: path traversal & invalid IDs rejected before disk access; chunked imageRead (512 KiB) and thumbWrite (44 KiB ok / >44 KiB rejected)', async () => {
     await withTempDir(async (dir) => {
       const store = createImageStore({ dir })
       try {
@@ -526,11 +528,11 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
           { ok: false, reason: 'missing' }
         )
 
-        // Save 2.5 MB PNG and read back in 1 MiB chunks until done
+        // Save 2.5 MB PNG and read back in 512 KiB chunks (IMAGE_READ_CHUNK_BYTES) until done
         const totalSize = Math.floor(2.5 * 1024 * 1024)
         const original = makePngBuffer(totalSize, 800, 600, 0x7e)
-        original[IMAGE_CHUNK_BYTES] = 0x12
-        original[IMAGE_CHUNK_BYTES * 2] = 0x34
+        original[IMAGE_READ_CHUNK_BYTES] = 0x12
+        original[IMAGE_READ_CHUNK_BYTES * 2] = 0x34
         const saved = await store.saveImageBuffer(original, { w: 800, h: 600 })
         assert.equal(saved.ok, true)
         if (!saved.ok) assert.fail('expected saved image')
@@ -546,13 +548,14 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
           if (!readRes.ok) assert.fail('expected chunk read ok')
           assert.equal(readRes.mime, 'image/png')
           const decoded = Buf.from(readRes.dataB64, 'base64')
+          assert.ok(decoded.byteLength <= IMAGE_READ_CHUNK_BYTES)
           chunks.push(decoded)
           offset += decoded.byteLength
           reads += 1
           if (readRes.done) break
           assert.ok(reads < 10, 'read loop must terminate')
         }
-        assert.equal(reads, 3)
+        assert.equal(reads, 5)
         const reconstructed = Buf.concat(chunks)
         assert.equal(reconstructed.byteLength, totalSize)
         assert.equal(computeSha256(reconstructed), saved.image.sha256)
@@ -563,8 +566,8 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
           { ok: false, reason: 'missing' }
         )
 
-        // 70 KB thumb rejected with too_big
-        const bigThumb = Buf.alloc(70 * 1024, 0xaa)
+        // 44 KiB + 1 byte thumb rejected with too_big
+        const bigThumb = Buf.alloc(MAX_THUMB_BYTES + 1, 0xaa)
         assert.deepEqual(
           await store.handleThumbWrite({ id, dataB64: bigThumb.toString('base64') }),
           { ok: false, reason: 'too_big' }
@@ -574,8 +577,8 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
           { ok: false, reason: 'missing' }
         )
 
-        // 60 KB thumb succeeds and reads back identically
-        const okThumb = makeJpegBuffer(60 * 1024)
+        // 40 KiB thumb succeeds and reads back identically
+        const okThumb = makeJpegBuffer(40 * 1024)
         assert.deepEqual(
           await store.handleThumbWrite({ id, dataB64: okThumb.toString('base64') }),
           { ok: true }
@@ -590,7 +593,7 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
           computeSha256(okThumb)
         )
 
-        // Exact 64 KB (MAX_THUMB_BYTES) also succeeds
+        // Exact 44 KiB (MAX_THUMB_BYTES) also succeeds
         const exactThumb = makeJpegBuffer(MAX_THUMB_BYTES)
         assert.deepEqual(
           await store.handleThumbWrite({ id, dataB64: exactThumb.toString('base64') }),
@@ -685,6 +688,70 @@ describe('On Deck image store (W3-07, W3-08, W3-13, S3-03)', () => {
         (await fs.readdir(imagesDir)).sort(),
         [`${refId}.png`, `${refId}.thumb.jpg`, 'unrelated-note.txt'].sort()
       )
+    })
+  })
+
+  test('X2: writeFileAtomic / mkdir / readFile failures surface safe error codes via onError without leaking paths', async () => {
+    await withTempDir(async (dir) => {
+      const errors: Array<{ op: string; code: string }> = []
+      let failMkdir = true
+      let failThumbWrite = false
+
+      const store = createImageStore({
+        dir,
+        onError: (info) => errors.push(info),
+        fsOps: {
+          mkdir: async (p, opts) => {
+            if (failMkdir) {
+              const err = new Error(`EACCES: permission denied, mkdir '${p}'`) as Error & {
+                code: string
+              }
+              err.code = 'EACCES'
+              throw err
+            }
+            return await fs.mkdir(p, opts)
+          },
+          writeFile: async (p, data) => {
+            if (failThumbWrite && p.includes('.thumb.jpg')) {
+              const err = new Error(`ENOSPC: no space left on device, write '${p}'`) as Error & {
+                code: string
+              }
+              err.code = 'ENOSPC'
+              throw err
+            }
+            await fs.writeFile(p, data)
+          }
+        }
+      })
+
+      try {
+        const png = makePngBuffer(256, 32, 32, 0x33)
+        const res1 = await store.saveImageBuffer(png, { w: 32, h: 32 })
+        assert.deepEqual(res1, { ok: false, reason: 'write_failed' })
+        assert.deepEqual(errors, [{ op: 'imageWrite', code: 'EACCES' }])
+
+        failMkdir = false
+        failThumbWrite = true
+        const res2 = await store.saveImageBuffer(png, { w: 32, h: 32 })
+        assert.equal(res2.ok, true)
+        if (!res2.ok) assert.fail('expected save ok')
+
+        const thumbRes = await store.handleThumbWrite({
+          id: res2.image.id,
+          dataB64: makeJpegBuffer(1024).toString('base64')
+        })
+        assert.deepEqual(thumbRes, { ok: false, reason: 'write_failed' })
+        assert.deepEqual(errors, [
+          { op: 'imageWrite', code: 'EACCES' },
+          { op: 'thumbWrite', code: 'ENOSPC' }
+        ])
+
+        for (const e of errors) {
+          assert.equal(e.code.includes(dir), false)
+        }
+      } finally {
+        store.dispose()
+      }
     })
   })
 })

@@ -253,11 +253,16 @@ function isMaxBufferError(error: ExecFileError | null | undefined): boolean {
   return false
 }
 
+const SAFE_ERROR_CODE_REGEX = /^[A-Za-z0-9_.-]{1,64}$/
+
 function extractErrorCode(error: unknown, fallback: string): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as { code?: unknown }).code
-    if (code !== undefined && code !== null && String(code).length > 0) {
-      return String(code)
+    if (code !== undefined && code !== null) {
+      const str = String(code)
+      if (SAFE_ERROR_CODE_REGEX.test(str)) {
+        return str
+      }
     }
   }
   return fallback
@@ -341,7 +346,10 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       now: deps.now,
       setTimeout: deps.setTimeout,
       clearTimeout: deps.clearTimeout,
-      fsOps: deps.imageStoreFsOps
+      fsOps: deps.imageStoreFsOps,
+      onError: ({ op, code }) => {
+        orca.log(`${op} fs failed: code=${code}`)
+      }
     })
 
     const imageStoreDirPrefix = imageStore.dir.endsWith(path.sep)
@@ -1721,23 +1729,86 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     )
 
     disposables.push(
-      orca.panels.handle('imageWrite', (input) => imageStore.handleImageWrite(input))
+      orca.panels.handle('imageWrite', async (input) => {
+        const seq = typeof input?.seq === 'number' && Number.isFinite(input.seq) ? input.seq : -1
+        const rawBytes =
+          typeof input?.dataB64 === 'string' ? Math.floor((input.dataB64.length * 3) / 4) : 0
+        try {
+          const res = await imageStore.handleImageWrite(input)
+          if (!res.ok) {
+            const reportedBytes =
+              typeof res.bytes === 'number' && Number.isFinite(res.bytes) ? res.bytes : rawBytes
+            orca.log(
+              `imageWrite failed: reason=${res.reason} seq=${seq} rawBytes=${reportedBytes}`
+            )
+          }
+          return res
+        } catch (err) {
+          orca.log(
+            `imageWrite failed: code=${extractErrorCode(err, 'unexpected_error')} seq=${seq} rawBytes=${rawBytes}`
+          )
+          throw err
+        }
+      })
     )
 
     disposables.push(
-      orca.panels.handle('imageRead', (input) => imageStore.handleImageRead(input))
+      orca.panels.handle('imageRead', async (input) => {
+        const kind = input?.kind === 'thumb' || input?.kind === 'full' ? input.kind : 'unknown'
+        const offset =
+          typeof input?.offset === 'number' && Number.isFinite(input.offset) ? input.offset : -1
+        try {
+          const res = await imageStore.handleImageRead(input)
+          if (!res.ok) {
+            orca.log(`imageRead failed: reason=${res.reason} kind=${kind} offset=${offset}`)
+          }
+          return res
+        } catch (err) {
+          orca.log(
+            `imageRead failed: code=${extractErrorCode(err, 'unexpected_error')} kind=${kind} offset=${offset}`
+          )
+          throw err
+        }
+      })
     )
 
     disposables.push(
-      orca.panels.handle('thumbWrite', (input) => imageStore.handleThumbWrite(input))
+      orca.panels.handle('thumbWrite', async (input) => {
+        const rawBytes =
+          typeof input?.dataB64 === 'string' ? Math.floor((input.dataB64.length * 3) / 4) : 0
+        try {
+          const res = await imageStore.handleThumbWrite(input)
+          if (!res.ok) {
+            orca.log(
+              `thumbWrite failed: reason=${res.reason ?? 'write_failed'} rawBytes=${rawBytes}`
+            )
+          }
+          return res
+        } catch (err) {
+          orca.log(
+            `thumbWrite failed: code=${extractErrorCode(err, 'unexpected_error')} rawBytes=${rawBytes}`
+          )
+          throw err
+        }
+      })
     )
 
     disposables.push(
       orca.panels.handle('imageCopy', async (input) => {
-        if (!input || !isValidImageId(input.id)) {
-          return { ok: false, reason: 'invalid_id' as const }
+        try {
+          if (!input || !isValidImageId(input.id)) {
+            orca.log('imageCopy failed: reason=invalid_id')
+            return { ok: false, reason: 'invalid_id' as const }
+          }
+          const res = await copyImageById(input.id)
+          if (!res.ok && res.reason !== 'copy_failed') {
+            orca.log(`imageCopy failed: reason=${res.reason}`)
+          }
+          return res
+        } catch (err) {
+          orca.log(`imageCopy failed: code=${extractErrorCode(err, 'unexpected_error')}`)
+          throw err
         }
-        return copyImageById(input.id)
       })
     )
 

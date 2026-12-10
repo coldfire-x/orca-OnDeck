@@ -50,13 +50,15 @@ import {
 } from './worker'
 import {
   DRAFTS_BUDGET_BYTES,
-  IMAGE_CHUNK_BYTES,
   IMAGE_GC_DEBOUNCE_MS,
   IMAGE_GC_GRACE_MS,
+  IMAGE_READ_CHUNK_BYTES,
   IMAGE_UPLOAD_TIMEOUT_MS,
+  IMAGE_WRITE_CHUNK_BYTES,
   MAX_CLIPBOARD_BYTES,
   MAX_IMAGE_BYTES,
   MAX_IMAGES_TOTAL_BYTES,
+  MAX_THUMB_BYTES,
   OPEN_MISS_MS,
   PANEL_SHOWN_WAIT_MS,
   RESULT_MS_OK,
@@ -2956,18 +2958,18 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
     allSensitiveStrings.push(currentTestImagesDir)
 
-    // 1) 3-chunk 2.5 MB PNG upload
-    const totalBytes = Math.floor(2.5 * 1024 * 1024)
+    // 1) 3-chunk PNG upload (using IMAGE_WRITE_CHUNK_BYTES)
+    const totalBytes = Math.floor(2.5 * IMAGE_WRITE_CHUNK_BYTES)
     const png = makeTestPng(totalBytes, 1280, 720, 0x41)
-    png[IMAGE_CHUNK_BYTES] = 0x99
-    png[IMAGE_CHUNK_BYTES * 2] = 0x77
+    png[IMAGE_WRITE_CHUNK_BYTES] = 0x99
+    png[IMAGE_WRITE_CHUNK_BYTES * 2] = 0x77
     const expectedSha = computeSha256(png)
 
     assert.deepEqual(
       await worker.request('imageWrite', {
         uploadId: 'w3-07-png',
         seq: 0,
-        dataB64: png.subarray(0, IMAGE_CHUNK_BYTES).toString('base64'),
+        dataB64: png.subarray(0, IMAGE_WRITE_CHUNK_BYTES).toString('base64'),
         last: false,
         mime: 'image/png',
         w: 1280,
@@ -2979,7 +2981,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       await worker.request('imageWrite', {
         uploadId: 'w3-07-png',
         seq: 1,
-        dataB64: png.subarray(IMAGE_CHUNK_BYTES, IMAGE_CHUNK_BYTES * 2).toString('base64'),
+        dataB64: png
+          .subarray(IMAGE_WRITE_CHUNK_BYTES, IMAGE_WRITE_CHUNK_BYTES * 2)
+          .toString('base64'),
         last: false
       }),
       { ok: true }
@@ -2987,7 +2991,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const finalRes = await worker.request('imageWrite', {
       uploadId: 'w3-07-png',
       seq: 2,
-      dataB64: png.subarray(IMAGE_CHUNK_BYTES * 2).toString('base64'),
+      dataB64: png.subarray(IMAGE_WRITE_CHUNK_BYTES * 2).toString('base64'),
       last: true
     })
     assert.equal(finalRes.ok, true)
@@ -3521,7 +3525,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }
   })
 
-  test('W3-13: worker imageRead (thumb & chunked full, missing, invalid IDs) and thumbWrite (60 KB ok / 70 KB rejected)', async () => {
+  test('W3-13: worker imageRead (thumb & 512 KiB chunked full, missing, invalid IDs) and thumbWrite (44 KiB ok / >44 KiB rejected)', async () => {
     const host = mockHost({ capabilities: ['storage:own'] })
     const worker = await mountWorker(
       createWorker({
@@ -3531,16 +3535,17 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { host }
     )
 
-    // Upload a 1.5 MB PNG
+    // Upload a 1.5 MiB PNG
     const totalBytes = Math.floor(1.5 * 1024 * 1024)
     const png = makeTestPng(totalBytes, 640, 480, 0x3b)
-    png[IMAGE_CHUNK_BYTES] = 0xef
+    png[IMAGE_READ_CHUNK_BYTES] = 0xef
+    png[IMAGE_READ_CHUNK_BYTES * 2] = 0xcd
     const expectedSha = computeSha256(png)
 
     await worker.request('imageWrite', {
       uploadId: 'w3-13-up',
       seq: 0,
-      dataB64: png.subarray(0, IMAGE_CHUNK_BYTES).toString('base64'),
+      dataB64: png.subarray(0, IMAGE_READ_CHUNK_BYTES).toString('base64'),
       last: false,
       w: 640,
       h: 480
@@ -3548,28 +3553,41 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const uploaded = await worker.request('imageWrite', {
       uploadId: 'w3-13-up',
       seq: 1,
-      dataB64: png.subarray(IMAGE_CHUNK_BYTES).toString('base64'),
+      dataB64: png.subarray(IMAGE_READ_CHUNK_BYTES).toString('base64'),
       last: true
     })
     assert.equal(uploaded.ok, true)
     if (!uploaded.ok || !uploaded.image) assert.fail('expected upload ok')
     const id = uploaded.image.id
 
-    // Read full image in 2 chunks to done
+    // Read full image in 512 KiB chunks (3 chunks for 1.5 MiB) to done
     const r0 = await worker.request('imageRead', { id, kind: 'full', offset: 0 })
     assert.equal(r0.ok, true)
     if (!r0.ok) assert.fail('expected r0 ok')
     assert.equal(r0.done, false)
     assert.equal(r0.mime, 'image/png')
     const b0 = Buf.from(r0.dataB64, 'base64')
+    assert.equal(b0.byteLength, IMAGE_READ_CHUNK_BYTES)
 
     const r1 = await worker.request('imageRead', { id, kind: 'full', offset: b0.byteLength })
     assert.equal(r1.ok, true)
     if (!r1.ok) assert.fail('expected r1 ok')
-    assert.equal(r1.done, true)
+    assert.equal(r1.done, false)
     assert.equal(r1.mime, 'image/png')
     const b1 = Buf.from(r1.dataB64, 'base64')
-    assert.equal(computeSha256(Buf.concat([b0, b1])), expectedSha)
+    assert.equal(b1.byteLength, IMAGE_READ_CHUNK_BYTES)
+
+    const r2 = await worker.request('imageRead', {
+      id,
+      kind: 'full',
+      offset: b0.byteLength + b1.byteLength
+    })
+    assert.equal(r2.ok, true)
+    if (!r2.ok) assert.fail('expected r2 ok')
+    assert.equal(r2.done, true)
+    assert.equal(r2.mime, 'image/png')
+    const b2 = Buf.from(r2.dataB64, 'base64')
+    assert.equal(computeSha256(Buf.concat([b0, b1, b2])), expectedSha)
 
     // Missing & invalid IDs
     assert.deepEqual(
@@ -3591,15 +3609,15 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       )
     }
 
-    // thumbWrite 70 KB -> rejected (too_big); 60 KB -> ok & readable via imageRead thumb
+    // thumbWrite 44 KiB + 1 -> rejected (too_big); 44 KiB (MAX_THUMB_BYTES) -> ok & readable via imageRead thumb
     assert.deepEqual(
       await worker.request('thumbWrite', {
         id,
-        dataB64: Buf.alloc(70 * 1024, 0xaa).toString('base64')
+        dataB64: Buf.alloc(MAX_THUMB_BYTES + 1, 0xaa).toString('base64')
       }),
       { ok: false, reason: 'too_big' }
     )
-    const okThumb = Buf.alloc(60 * 1024, 0x55)
+    const okThumb = Buf.alloc(MAX_THUMB_BYTES, 0x55)
     assert.deepEqual(
       await worker.request('thumbWrite', { id, dataB64: okThumb.toString('base64') }),
       { ok: true }
@@ -3621,9 +3639,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.deactivate()
   })
 
-  test('W3-15: parkClipboard text budget pre-check blocks writes with danger "停放失败" + budgetFull when >240KB, and succeeds when evicting deleted fits budget', async () => {
+  test('W3-15: parkClipboard text budget pre-check blocks writes with danger "停放失败" + budgetFull when >60,000 B, and succeeds when evicting deleted fits budget', async () => {
     const baseNow = new Date(2026, 11, 10, 15, 40, 0).getTime()
-    // 5,000 Chinese chars = 15,000 UTF-8 bytes per item; 16 items = ~240,000 bytes!
+    // 5,000 Chinese chars = 15,000 UTF-8 bytes per item; 4 items = ~60,300 bytes (> 60,000 B)!
     const makeBigItem = (i: number) => ({
       id: `big-${i}`,
       text: `${String(i).padStart(2, '0')}${'汉'.repeat(4998)}`,
@@ -3631,13 +3649,13 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       updatedAt: baseNow - (i + 1) * 1000
     })
 
-    // 1) Over 240,000 bytes in items alone (16 x 5,000 Chinese chars) -> rejects parkClipboard with ZERO writes!
+    // 1) Over 60,000 bytes in items alone (4 x 5,000 Chinese chars) -> rejects parkClipboard with ZERO writes!
     {
       const clock = new FakeClock(baseNow)
-      const fullItems = Array.from({ length: 16 }, (_, i) => makeBigItem(i))
+      const fullItems = Array.from({ length: 4 }, (_, i) => makeBigItem(i))
       const draftsFull: DraftsData = { v: 1, items: fullItems, deleted: [] }
       assert.ok(
-        new TextEncoder().encode(JSON.stringify(draftsFull)).byteLength > DRAFTS_BUDGET_BYTES - 5000
+        new TextEncoder().encode(JSON.stringify(draftsFull)).byteLength > DRAFTS_BUDGET_BYTES
       )
 
       const double = createExecDouble([{ kind: 'ok', stdout: '汉'.repeat(2000) }])
@@ -3688,7 +3706,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     // 2) Same budget-full check in English
     {
       const clock = new FakeClock(baseNow)
-      const fullItems = Array.from({ length: 16 }, (_, i) => makeBigItem(i))
+      const fullItems = Array.from({ length: 4 }, (_, i) => makeBigItem(i))
       const double = createExecDouble([{ kind: 'ok', stdout: '汉'.repeat(2000) }])
       const host = mockHost({
         capabilities: ['storage:own'],
@@ -3725,11 +3743,11 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       await worker.deactivate()
     }
 
-    // 3) 10 items + 10 deleted (>240KB combined, but evicting deleted fits within 240KB) -> parks normally!
+    // 3) 3 items + 4 deleted (>60,000 B combined, but evicting deleted fits within 60,000 B) -> parks normally!
     {
       const clock = new FakeClock(baseNow)
-      const tenItems = Array.from({ length: 10 }, (_, i) => makeBigItem(i))
-      const tenDeleted = Array.from({ length: 10 }, (_, i) => ({
+      const threeItems = Array.from({ length: 3 }, (_, i) => makeBigItem(i))
+      const fourDeleted = Array.from({ length: 4 }, (_, i) => ({
         id: `del-${i}`,
         text: `${String(i).padStart(2, '0')}${'字'.repeat(4998)}`,
         parkedAt: baseNow - (i + 20) * 1000,
@@ -3740,7 +3758,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         capabilities: ['storage:own'],
         storage: {
           uiLocale: ZH_UI_LOCALE,
-          drafts: toJsonDrafts({ v: 1, items: tenItems, deleted: tenDeleted })
+          drafts: toJsonDrafts({ v: 1, items: threeItems, deleted: fourDeleted })
         }
       })
       const worker = await mountWorker(
@@ -3770,10 +3788,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       await worker.deactivate()
     }
 
-    // 4) Image park budget-full: drafts items already fill ~240KB -> image file cleaned up, ZERO inbox writes, danger 停放失败 + budgetFull
+    // 4) Image park budget-full: drafts items already fill >60,000 B -> image file cleaned up, ZERO inbox writes, danger 停放失败 + budgetFull
     {
       const clock = new FakeClock(baseNow)
-      const fullItems = Array.from({ length: 16 }, (_, i) => makeBigItem(i))
+      const fullItems = Array.from({ length: 4 }, (_, i) => makeBigItem(i))
       const imgBuf = makeTestPng(8192, 640, 480, 0x41)
       const double = createExecDouble(
         [
@@ -5207,6 +5225,148 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
       await worker.deactivate()
     }
+  })
+
+  test('X2-01: worker logs code-only diagnostics on imageWrite/imageRead/thumbWrite/imageCopy failures (incl. EACCES/ENOSPC) with ZERO paths/bytes/ids', async () => {
+    const secretMarker = 'SECRET_IMAGE_BYTES_MARKER_X2'
+    allSensitiveStrings.push(secretMarker)
+    let failWriteMode: 'none' | 'eacces' | 'enospc' = 'eacces'
+
+    const host = mockHost({ capabilities: ['storage:own'] })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: createExecDouble().execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        imageStoreFsOps: {
+          mkdir: async (p, opts) => {
+            if (failWriteMode === 'eacces') {
+              const err = new Error(`EACCES: cannot mkdir ${p} ${secretMarker}`) as Error & {
+                code: string
+              }
+              err.code = 'EACCES'
+              throw err
+            }
+            return await (
+              nodeFsPromises as unknown as {
+                mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>
+              }
+            ).mkdir(p, opts)
+          },
+          writeFile: async (p, data) => {
+            if (failWriteMode === 'enospc' && p.includes('.thumb.jpg')) {
+              const err = new Error(`ENOSPC: disk full at ${p} ${secretMarker}`) as Error & {
+                code: string
+              }
+              err.code = 'ENOSPC'
+              throw err
+            }
+            await fs.writeFile(p, data)
+          }
+        }
+      }),
+      { host }
+    )
+
+    const validPng = makeTestPng(256, 32, 32, 0x22)
+    const validPngB64 = validPng.toString('base64')
+    const badMagicB64 = Buf.from(`%PDF-1.7 ${secretMarker}`, 'utf8').toString('base64')
+
+    // 1) imageWrite mkdir EACCES -> logs fs code=EACCES and reason=write_failed
+    assert.deepEqual(
+      await worker.request('imageWrite', {
+        uploadId: 'x2-eacces',
+        seq: 0,
+        dataB64: validPngB64,
+        last: true,
+        w: 32,
+        h: 32
+      }),
+      { ok: false, reason: 'write_failed' }
+    )
+
+    // 2) imageWrite bad_image -> logs reason=bad_image
+    assert.deepEqual(
+      await worker.request('imageWrite', {
+        uploadId: 'x2-bad',
+        seq: 0,
+        dataB64: badMagicB64,
+        last: true
+      }),
+      { ok: false, reason: 'bad_image' }
+    )
+
+    // 3) Upload valid PNG, then thumbWrite too_big & thumbWrite ENOSPC
+    failWriteMode = 'enospc'
+    const saved = await worker.request('imageWrite', {
+      uploadId: 'x2-ok',
+      seq: 0,
+      dataB64: validPngB64,
+      last: true,
+      w: 32,
+      h: 32
+    })
+    assert.equal(saved.ok, true)
+    if (!saved.ok || !saved.image) assert.fail('expected saved image')
+    const savedId = saved.image.id
+
+    assert.deepEqual(
+      await worker.request('thumbWrite', {
+        id: savedId,
+        dataB64: Buf.alloc(MAX_THUMB_BYTES + 1, 0xaa).toString('base64')
+      }),
+      { ok: false, reason: 'too_big' }
+    )
+    assert.deepEqual(
+      await worker.request('thumbWrite', {
+        id: savedId,
+        dataB64: Buf.alloc(256, 0xbb).toString('base64')
+      }),
+      { ok: false, reason: 'write_failed' }
+    )
+
+    // 4) imageRead missing & imageCopy missing / invalid_id
+    assert.deepEqual(
+      await worker.request('imageRead', {
+        id: '00000000000000000000000000000000',
+        kind: 'full',
+        offset: 0
+      }),
+      { ok: false, reason: 'missing' }
+    )
+    assert.deepEqual(
+      await worker.request('imageCopy', { id: '00000000000000000000000000000000' }),
+      { ok: false, reason: 'missing' }
+    )
+    assert.deepEqual(
+      await worker.request('imageCopy', { id: '../escape' }),
+      { ok: false, reason: 'invalid_id' }
+    )
+
+    const joined = worker.logs.join('\n')
+    assert.match(joined, /imageWrite fs failed: code=EACCES/)
+    assert.match(joined, /imageWrite failed: reason=write_failed seq=0/)
+    assert.match(joined, /imageWrite failed: reason=bad_image seq=0/)
+    assert.match(joined, /thumbWrite failed: reason=too_big/)
+    assert.match(joined, /thumbWrite fs failed: code=ENOSPC/)
+    assert.match(joined, /thumbWrite failed: reason=write_failed/)
+    assert.match(joined, /imageRead failed: reason=missing kind=full offset=0/)
+    assert.match(joined, /imageCopy failed: reason=missing/)
+    assert.match(joined, /imageCopy failed: reason=invalid_id/)
+
+    assert.equal(joined.includes(secretMarker), false)
+    assert.equal(joined.includes(currentTestImagesDir), false)
+    assert.equal(joined.includes(savedId), false)
+    assert.equal(joined.includes(validPngB64), false)
+    assert.equal(joined.includes('../escape'), false)
+
+    allWorkerAudits.push({
+      name: 'X2-01',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
   })
 
   test('W2-15: across all worker tests, worker ONLY sets new inbox.* keys and ONLY deletes own older copied inbox.* keys, never writes drafts/compose/uiLocale/backups, ZERO refusals', () => {

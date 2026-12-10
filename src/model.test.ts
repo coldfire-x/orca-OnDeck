@@ -4,11 +4,12 @@ import {
   ALLOWED_IMAGE_MIMES,
   COPY_PREVIEW_CHARS,
   DRAFTS_BUDGET_BYTES,
-  IMAGE_CHUNK_BYTES,
   IMAGE_GC_DEBOUNCE_MS,
   IMAGE_GC_GRACE_MS,
   IMAGE_ID_REGEX,
+  IMAGE_READ_CHUNK_BYTES,
   IMAGE_UPLOAD_TIMEOUT_MS,
+  IMAGE_WRITE_CHUNK_BYTES,
   INBOX_KEY_PREFIX,
   MAX_CLIPBOARD_BYTES,
   MAX_DELETED_ITEMS,
@@ -1144,16 +1145,17 @@ function makeImage(
 }
 
 describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
-  test('v0.3 constants match technical spec §22-§26', () => {
+  test('v0.3.1 constants match technical spec §22-§26 & X2', () => {
     assert.equal(MAX_IMAGES_PER_DRAFT, 4)
     assert.equal(MAX_IMAGE_BYTES, 10 * 1024 * 1024)
     assert.equal(MAX_IMAGES_TOTAL_BYTES, 300 * 1024 * 1024)
-    assert.equal(MAX_THUMB_BYTES, 64 * 1024)
-    assert.equal(IMAGE_CHUNK_BYTES, 1024 * 1024)
+    assert.equal(MAX_THUMB_BYTES, 44 * 1024)
+    assert.equal(IMAGE_WRITE_CHUNK_BYTES, 45 * 1024)
+    assert.equal(IMAGE_READ_CHUNK_BYTES, 512 * 1024)
     assert.equal(IMAGE_UPLOAD_TIMEOUT_MS, 60_000)
     assert.equal(IMAGE_GC_DEBOUNCE_MS, 5_000)
     assert.equal(IMAGE_GC_GRACE_MS, 10 * 60 * 1000)
-    assert.equal(DRAFTS_BUDGET_BYTES, 240_000)
+    assert.equal(DRAFTS_BUDGET_BYTES, 60_000)
     assert.deepEqual(ALLOWED_IMAGE_MIMES, [
       'image/png',
       'image/jpeg',
@@ -1617,16 +1619,16 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
     assert.equal(referenced.size, 5)
   })
 
-  test('U3-08: fitDraftsBudget evicts oldest deleted first to <= 240,000 bytes and rejects when items alone exceed budget', () => {
+  test('U3-08: fitDraftsBudget evicts oldest deleted first to <= 60,000 bytes and rejects when items alone exceed budget', () => {
     const longZh = '中'.repeat(MAX_DRAFT_LENGTH) // 15,000 UTF-8 bytes each
 
-    // 10 items + 20 deleted (~450 KB total) -> evicts oldest deleted until <= 240,000 bytes; items untouched
+    // 2 items (~30 KB) + 10 deleted (~150 KB) -> evicts oldest deleted until <= 60,000 bytes; items untouched
     let state = createEmptyDrafts()
-    for (let i = 1; i <= 20; i += 1) {
+    for (let i = 1; i <= 10; i += 1) {
       state = parkDraft(state, longZh, i * 100, `del-${i}`).drafts
       state = deleteDraft(state, `del-${i}`, 10_000 + i).drafts
     }
-    for (let i = 1; i <= 10; i += 1) {
+    for (let i = 1; i <= 2; i += 1) {
       state = parkDraft(state, longZh, 20_000 + i, `item-${i}`).drafts
     }
     const beforeSnapshot = cloneDrafts(state)
@@ -1642,15 +1644,15 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
       // Evicted from oldest end of deleted (del-1, del-2, ...)
       assert.ok(fitted.evictedDeleted.length > 0)
       assert.equal(fitted.evictedDeleted[0].id, 'del-1')
-      assert.equal(fitted.drafts.deleted[0].id, 'del-20')
-      assert.equal(fitted.drafts.deleted.length + fitted.evictedDeleted.length, 20)
+      assert.equal(fitted.drafts.deleted[0].id, 'del-10')
+      assert.equal(fitted.drafts.deleted.length + fitted.evictedDeleted.length, 10)
     }
     // Original state is NOT mutated
     assert.deepEqual(state, beforeSnapshot)
 
-    // 17 items of 5,000 Chinese chars (~255 KB > 240,000) with 0 deleted -> ok: false, unmutated
+    // 5 items of 5,000 Chinese chars (~75 KB > 60,000) with 0 deleted -> ok: false, unmutated
     let overItems = createEmptyDrafts()
-    for (let i = 1; i <= 17; i += 1) {
+    for (let i = 1; i <= 5; i += 1) {
       overItems = parkDraft(overItems, longZh, i * 100, `big-${i}`).drafts
     }
     const overBefore = cloneDrafts(overItems)
@@ -1784,15 +1786,15 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
   test('U3-12: concurrent write budget check rejects over-budget inbox merge until space is freed', () => {
     const longZh = '中'.repeat(MAX_DRAFT_LENGTH) // 15,000 UTF-8 bytes each
 
-    // Build drafts right under budget: 15 items (~225 KB <= 240,000)
+    // Build drafts right under budget: 3 items (~45 KB <= 60,000)
     let drafts = createEmptyDrafts()
-    for (let i = 1; i <= 15; i += 1) {
+    for (let i = 1; i <= 3; i += 1) {
       drafts = parkDraft(drafts, longZh, i * 100, `item-${i}`).drafts
     }
     const baseFit = fitDraftsBudget(drafts)
     assert.equal(baseFit.ok, true)
 
-    // Pending inbox has 2 large park ops (~30 KB -> total ~255 KB > 240,000)
+    // Pending inbox has 2 large park ops (~30 KB -> total ~75 KB > 60,000)
     const pendingInbox: InboxEntry[] = [
       { key: makeInboxKey(9001, 'in-1'), op: { v: 1, op: 'park', id: 'in-1', text: longZh, at: 9001 } },
       { key: makeInboxKey(9002, 'in-2'), op: { v: 1, op: 'park', id: 'in-2', text: longZh, at: 9002 } }
@@ -1803,10 +1805,10 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
     assert.equal(attempted.ok, false)
     assert.ok(attempted.bytes > DRAFTS_BUDGET_BYTES)
 
-    // Free space by removing 3 items (and emptying deleted), then retry merge -> succeeds!
+    // Free space by removing 2 items (and emptying deleted), then retry merge -> succeeds!
     const freed: DraftsData = {
       v: 1,
-      items: drafts.items.slice(0, 12),
+      items: drafts.items.slice(0, 1),
       deleted: []
     }
     const retried = fitDraftsBudget(applyInbox(freed, pendingInbox))
@@ -1815,7 +1817,7 @@ describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
       assert.ok(retried.bytes <= DRAFTS_BUDGET_BYTES)
       assert.equal(retried.drafts.items[0].id, 'in-2')
       assert.equal(retried.drafts.items[1].id, 'in-1')
-      assert.equal(retried.drafts.items.length, 14)
+      assert.equal(retried.drafts.items.length, 3)
     }
   })
 })

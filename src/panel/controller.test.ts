@@ -15,7 +15,13 @@ import {
   DUPLICATE_IMAGE_NOTICE_MS,
   IMAGE_REMOVED_NOTICE_MS,
   IMAGE_WARN_NOTICE_MS,
+  RATE_LIMIT_DEFAULT_RETRY_MS,
+  RATE_LIMIT_MAX_RETRIES,
+  RATE_LIMIT_MAX_RETRY_MS,
+  RATE_LIMIT_MIN_RETRY_MS,
   STEP_COPY_NEXT_NOTICE_MS,
+  UPLOAD_RATE_LIMIT_MAX,
+  UPLOAD_RATE_LIMIT_WINDOW_MS,
   base64ToBytes,
   bytesToBase64,
   computeThumbLayout,
@@ -32,9 +38,11 @@ import {
 import { getMessages } from '../i18n'
 import {
   DRAFTS_BUDGET_BYTES,
-  IMAGE_CHUNK_BYTES,
+  IMAGE_READ_CHUNK_BYTES,
+  IMAGE_WRITE_CHUNK_BYTES,
   MAX_DRAFT_LENGTH,
   MAX_IMAGE_BYTES,
+  MAX_THUMB_BYTES,
   canPark,
   countCopied,
   countParked,
@@ -45,6 +53,15 @@ import {
   type DraftImage,
   type DraftsData
 } from '../model'
+import {
+  ORCA_PANEL_MESSAGE_MAX_BYTES,
+  ORCA_PANEL_RATE_LIMIT_MAX,
+  ORCA_PANEL_RATE_LIMIT_WINDOW_MS,
+  ORCA_PANEL_RESULT_MAX_BYTES,
+  createStrictPanelBridge,
+  makePanelBridgeError,
+  type StrictPanelBridge
+} from '../strict-panel-bridge'
 
 const NOW = 1_760_000_000_000
 const MIN = 60_000
@@ -73,6 +90,10 @@ class ControllableClock {
 
   clearTimeout = (handle: unknown): void => {
     this.timers.delete(handle as number)
+  }
+
+  pendingCount(): number {
+    return this.timers.size
   }
 
   async advance(ms: number): Promise<void> {
@@ -159,6 +180,7 @@ function makeSampleImage(seed = 'a'): DraftImage {
 interface MountedController {
   controller: PanelController
   host: MockHost
+  bridge: StrictPanelBridge
   clock: ControllableClock
   pluginRequests: { name: string; input: unknown }[]
   stateHistory: PanelState[]
@@ -179,6 +201,7 @@ async function mountController(options?: {
   waitReady?: boolean
   saveAs?: SaveAsFn
   generateThumb?: GenerateThumbFn
+  omitRetryAfterMs?: boolean
 }): Promise<MountedController> {
   const host =
     options?.host ??
@@ -233,9 +256,16 @@ async function mountController(options?: {
   const clock = new ControllableClock(options?.initialTime ?? NOW)
   const stateHistory: PanelState[] = []
 
-  const controller = createPanelController({
+  const bridge = createStrictPanelBridge({
     storage: bridgedStorage,
     plugin,
+    now: clock.now,
+    omitRetryAfterMs: options?.omitRetryAfterMs
+  })
+
+  const controller = createPanelController({
+    storage: bridge.storage,
+    plugin: bridge.plugin,
     locale: options?.locale ?? 'zh-CN',
     saveAs: options?.saveAs,
     generateThumb: options?.generateThumb,
@@ -256,10 +286,11 @@ async function mountController(options?: {
   return {
     controller,
     host,
+    bridge,
     clock,
     pluginRequests,
     stateHistory,
-    storage: bridgedStorage,
+    storage: bridge.storage,
     async post(event: string, payload: JsonValue = {}): Promise<void> {
       const handlers = eventHandlers.get(event)
       if (handlers) {
@@ -2261,14 +2292,14 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
     await mounted.unmount()
   })
 
-  test('Budget guard (AC-36): automatically evicts oldest deleted entries before writing drafts to stay <= 240,000 bytes', async () => {
-    // 10 active 5,000-CJK-char drafts (~150 KB) + 12 deleted 5,000-CJK-char drafts (~180 KB)
+  test('Budget guard (AC-36): automatically evicts oldest deleted entries before writing drafts to stay <= 60,000 bytes (and <= 65,536 B bridge cap)', async () => {
+    // 2 active 5,000-CJK-char drafts (~30 KB) + 5 deleted 5,000-CJK-char drafts (~75 KB)
     // Parking 1 more draft triggers fitDraftsBudget to evict oldest deleted entries automatically!
     const bigText = '汉'.repeat(MAX_DRAFT_LENGTH)
-    const activeItems = Array.from({ length: 10 }, (_, idx) =>
+    const activeItems = Array.from({ length: 2 }, (_, idx) =>
       makeDraft(`a-${idx}`, `${idx}:${bigText.slice(2)}`, NOW - (idx + 1) * MIN)
     )
-    const deletedItems = Array.from({ length: 12 }, (_, idx) => ({
+    const deletedItems = Array.from({ length: 5 }, (_, idx) => ({
       id: `del-${idx}`,
       text: `${idx}:${bigText.slice(2)}`,
       parkedAt: NOW - (idx + 20) * MIN,
@@ -2286,21 +2317,26 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
 
     await mounted.controller.park()
     const stored = mounted.host.data().storage.drafts as DraftsData
-    assert.equal(stored.items.length, 11, 'all 10 existing + 1 new active draft preserved')
-    assert.ok(stored.deleted.length < 12, 'oldest deleted entries evicted to fit budget')
-    assert.equal(stored.deleted[0].id, 'del-0', 'newest deleted entry kept')
+    assert.equal(stored.items.length, 3, 'all 2 existing + 1 new active draft preserved')
+    assert.ok(stored.deleted.length < 5, 'oldest deleted entries evicted to fit budget')
     assert.ok(
       measureDraftsBytes(stored) <= DRAFTS_BUDGET_BYTES,
       `stored drafts (${measureDraftsBytes(stored)} B) must stay <= ${DRAFTS_BUDGET_BYTES} B`
     )
+    assert.ok(
+      mounted.bridge.stats.maxMessageBytesFor({ action: 'storage.set', key: 'drafts' }) <=
+        ORCA_PANEL_MESSAGE_MAX_BYTES
+    )
+    assert.equal(mounted.bridge.stats.tooLargeHits, 0)
     assert.equal(mounted.controller.getState().notice, null)
     await mounted.unmount()
   })
 
   test('Budget guard (AC-36): full budget blocks park, restore, and inline edit without writing drafts and preserves user content', async () => {
-    // 16 active 5,000-CJK-char drafts (~241 KB -> actually 15 * 15,070 = 226 KB fits, 16th pushes > 240,000 B!)
+    // 3 full 5,000-CJK-char drafts (~45 KB) + 1 medium (~9 KB) = ~54 KB < 60,000 B;
+    // adding 1 more full draft (~15 KB) or expanding near-3 to 5,000 CJK chars exceeds 60,000 B!
     const bigText = '汉'.repeat(MAX_DRAFT_LENGTH)
-    const fifteenFullItems = Array.from({ length: 15 }, (_, idx) =>
+    const threeFullItems = Array.from({ length: 3 }, (_, idx) =>
       makeDraft(`full-${idx}`, `f${String(idx).padStart(2, '0')}${bigText.slice(3)}`, NOW - (idx + 1) * MIN)
     )
     const oneDeleted = {
@@ -2309,12 +2345,10 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
       parkedAt: NOW - 50 * MIN,
       deletedAt: NOW - 2 * MIN
     }
-    // Check sizes: 15 active (~226 KB) + 1 deleted (~15 KB) = ~241 KB;
-    // Wait: make 15 active + 1 medium active so 16 active is ~235 KB, and adding a 17th full draft exceeds 240,000!
     const mediumText = '中'.repeat(3000)
     const nearFullItems = [
-      ...fifteenFullItems,
-      makeDraft('near-15', mediumText, NOW - 16 * MIN)
+      ...threeFullItems,
+      makeDraft('near-3', mediumText, NOW - 4 * MIN)
     ]
     const initialDrafts = makeDraftsStorage(nearFullItems, [oneDeleted]) as unknown as DraftsData
     // Ensure adding one more bigText exceeds DRAFTS_BUDGET_BYTES even with deleted=[]
@@ -2363,8 +2397,8 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
     )
 
     // 3. Inline edit growing past budget -> ZERO drafts writes, editSaveState='error' with reason='budgetFull', card stays open with edited text!
-    await mounted.controller.startEdit('near-15')
-    mounted.controller.onEditChange('near-15', bigText)
+    await mounted.controller.startEdit('near-3')
+    mounted.controller.onEditChange('near-3', bigText)
     await mounted.clock.advance(AUTO_SAVE_DEBOUNCE_MS + 10)
     await mounted.controller.settled()
 
@@ -2373,14 +2407,14 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
       writesBeforePark,
       'must NOT write drafts when edit exceeds budget'
     )
-    assert.equal(mounted.controller.getState().editingId, 'near-15')
+    assert.equal(mounted.controller.getState().editingId, 'near-3')
     assert.equal(mounted.controller.getState().editSaveState, 'error')
     assert.equal(mounted.controller.getState().editSaveErrorReason, 'budgetFull')
-    assert.equal(mounted.controller.getState().drafts.items[15].text, bigText)
+    assert.equal(mounted.controller.getState().drafts.items[3].text, bigText)
 
     // Clicking Done/collapseEdit while over budget keeps edit open with budgetFull error!
     await mounted.controller.collapseEdit()
-    assert.equal(mounted.controller.getState().editingId, 'near-15')
+    assert.equal(mounted.controller.getState().editingId, 'near-3')
     assert.equal(mounted.controller.getState().editSaveState, 'error')
     assert.equal(mounted.controller.getState().editSaveErrorReason, 'budgetFull')
 
@@ -2390,7 +2424,8 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
     assert.equal(mounted.controller.getState().editSaveErrorReason, null)
     const storedAfterFree = mounted.host.data().storage.drafts as DraftsData
     assert.ok(measureDraftsBytes(storedAfterFree) <= DRAFTS_BUDGET_BYTES)
-    assert.equal(storedAfterFree.items.find((i) => i.id === 'near-15')?.text, bigText)
+    assert.equal(storedAfterFree.items.find((i) => i.id === 'near-3')?.text, bigText)
+    assert.equal(mounted.bridge.stats.tooLargeHits, 0)
 
     await mounted.unmount()
   })
@@ -2398,10 +2433,10 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
   test('U3-12: inbox merge over budget writes ZERO drafts, keeps inbox keys untouched, shows budgetFullParkNotice, and auto-merges after space is freed', async () => {
     const bigText = '汉'.repeat(MAX_DRAFT_LENGTH)
     const nearFullItems = [
-      ...Array.from({ length: 15 }, (_, idx) =>
+      ...Array.from({ length: 3 }, (_, idx) =>
         makeDraft(`full-${idx}`, `f${String(idx).padStart(2, '0')}${bigText.slice(3)}`, NOW - (idx + 2) * MIN)
       ),
-      makeDraft('near-15', '中'.repeat(3000), NOW - 20 * MIN)
+      makeDraft('near-3', '中'.repeat(3000), NOW - 20 * MIN)
     ]
     const inboxKey = `inbox.${NOW}-w-big`
     const zhMsg = getMessages('zh-CN')
@@ -2433,7 +2468,7 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
       'must NOT delete inbox.* key when budget is full'
     )
     assert.ok(mounted.host.data().storage[inboxKey], 'inbox key must stay in storage')
-    assert.equal(countParked(mounted.controller.getState().drafts), 16)
+    assert.equal(countParked(mounted.controller.getState().drafts), 4)
     assert.equal(mounted.controller.getState().notice?.kind, 'budgetFullPark')
     assert.equal(mounted.controller.getState().notice?.tone, 'danger')
     assert.equal(
@@ -2449,7 +2484,8 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
     const storedAfter = mounted.host.data().storage.drafts as DraftsData
     assert.ok(measureDraftsBytes(storedAfter) <= DRAFTS_BUDGET_BYTES)
     assert.equal(storedAfter.items[0].id, 'w-big', 'pending worker inbox draft merged at top')
-    assert.equal(storedAfter.items.length, 16)
+    assert.equal(storedAfter.items.length, 4)
+    assert.equal(mounted.bridge.stats.tooLargeHits, 0)
 
     await mounted.unmount()
   })
@@ -2475,7 +2511,7 @@ function makeIncomingPng(size: number, seedByte = 0x42, w = 800, h = 480): Incom
 }
 
 describe('On Deck v0.3 HTML panel W5 images & sequential copy (H-04 ~ H-13, U3-11)', () => {
-  test('H-04, H-05 & H-06: chunked imageWrite (2.5 MiB -> 3 chunks), upload placeholder, thumbWrite, compose persistence, and duplicate detection (U3-11)', async () => {
+  test('H-04, H-05 & H-06: chunked imageWrite (2.5 x 45 KiB -> 3 chunks), upload placeholder, thumbWrite, compose persistence, and duplicate detection (U3-11)', async () => {
     const zhMsg = getMessages('zh-CN')
     const receivedChunks: {
       uploadId: string
@@ -2561,8 +2597,8 @@ describe('On Deck v0.3 HTML panel W5 images & sequential copy (H-04 ~ H-13, U3-1
       }
     })
 
-    // 1. Add a 2.5 MiB image to composer -> verify upload placeholder while in-flight & 3 chunks (1 MiB, 1 MiB, 0.5 MiB)
-    const bigSize = Math.floor(2.5 * IMAGE_CHUNK_BYTES)
+    // 1. Add a 2.5 x 45 KiB image to composer -> verify upload placeholder while in-flight & 3 chunks (45 KiB, 45 KiB, 22.5 KiB)
+    const bigSize = Math.floor(2.5 * IMAGE_WRITE_CHUNK_BYTES)
     const bigIncoming = makeIncomingPng(bigSize, 0x11, 1280, 720)
     const uploadPromise = mounted.controller.addImagesToComposer([bigIncoming])
     await flushMicrotasks()
@@ -2575,15 +2611,20 @@ describe('On Deck v0.3 HTML panel W5 images & sequential copy (H-04 ~ H-13, U3-1
     await mounted.controller.settled()
 
     assert.equal(mounted.controller.getState().composerUploadingCount, 0)
-    assert.equal(receivedChunks.length, 3, '2.5 MiB split into exactly 3 chunks')
+    assert.equal(receivedChunks.length, 3, '2.5 x 45 KiB split into exactly 3 chunks')
     assert.deepEqual(
       receivedChunks.map((c) => [c.seq, c.last, c.byteLength]),
       [
-        [0, false, IMAGE_CHUNK_BYTES],
-        [1, false, IMAGE_CHUNK_BYTES],
-        [2, true, bigSize - 2 * IMAGE_CHUNK_BYTES]
+        [0, false, IMAGE_WRITE_CHUNK_BYTES],
+        [1, false, IMAGE_WRITE_CHUNK_BYTES],
+        [2, true, bigSize - 2 * IMAGE_WRITE_CHUNK_BYTES]
       ]
     )
+    assert.ok(
+      mounted.bridge.stats.maxMessageBytesFor({ action: 'plugin.request', name: 'imageWrite' }) <=
+        ORCA_PANEL_MESSAGE_MAX_BYTES
+    )
+    assert.equal(mounted.bridge.stats.tooLargeHits, 0)
     assert.equal(mounted.controller.getState().composerImages.length, 1)
     assert.equal(mounted.controller.getState().composerImages[0].id, imgBySeed[0].id)
     assert.equal(thumbWrites.length, 1)
@@ -3277,5 +3318,481 @@ describe('On Deck v0.3 HTML panel W5 images & sequential copy (H-04 ~ H-13, U3-1
     )
 
     await mounted.unmount()
+  })
+})
+
+describe('On Deck v0.3.1 HTML panel message limits, throttle, backoff & logging (X2)', () => {
+  test('X2-01: strict panel bridge enforces 65,536 B outbound cap, 1,048,576 B result cap, and 120/10s sliding-window rate limit', async () => {
+    const mounted = await mountController({
+      requests: {
+        shown: { ok: true },
+        pingSmall: () => ({ ok: true }),
+        bigReply: () => ({ ok: true, dataB64: 'A'.repeat(ORCA_PANEL_RESULT_MAX_BYTES + 1) })
+      }
+    })
+
+    // 1) Outbound message > 65,536 B -> too_large
+    let outboundErr: unknown = null
+    try {
+      await mounted.bridge.storage.set('oversized', 'x'.repeat(ORCA_PANEL_MESSAGE_MAX_BYTES))
+    } catch (err) {
+      outboundErr = err
+    }
+    assert.equal((outboundErr as { code?: string })?.code, 'too_large')
+
+    // 2) Worker result > 1,048,576 B -> too_large
+    let resultErr: unknown = null
+    try {
+      await (mounted.bridge.plugin.request as (n: string, p?: JsonValue) => Promise<unknown>)(
+        'bigReply',
+        {}
+      )
+    } catch (err) {
+      resultErr = err
+    }
+    assert.equal((resultErr as { code?: string })?.code, 'too_large')
+
+    // 3) 120 messages / 10,000 ms sliding window -> 121st rejects with rate_limited (with and without retryAfterMs)
+    await mounted.clock.advance(ORCA_PANEL_RATE_LIMIT_WINDOW_MS + 10)
+    for (let i = 0; i < ORCA_PANEL_RATE_LIMIT_MAX; i += 1) {
+      await (mounted.bridge.plugin.request as (n: string, p?: JsonValue) => Promise<unknown>)(
+        'pingSmall',
+        { i }
+      )
+    }
+    let rlErr: unknown = null
+    try {
+      await (mounted.bridge.plugin.request as (n: string, p?: JsonValue) => Promise<unknown>)(
+        'pingSmall',
+        { i: 999 }
+      )
+    } catch (err) {
+      rlErr = err
+    }
+    assert.equal((rlErr as { code?: string })?.code, 'rate_limited')
+    assert.ok(typeof (rlErr as { retryAfterMs?: number })?.retryAfterMs === 'number')
+
+    // Omitting retryAfterMs (matching Orca main's admitPluginPanelCall)
+    mounted.bridge.setOmitRetryAfterMs(true)
+    let rlNoRetryErr: unknown = null
+    try {
+      await (mounted.bridge.plugin.request as (n: string, p?: JsonValue) => Promise<unknown>)(
+        'pingSmall',
+        { i: 1000 }
+      )
+    } catch (err) {
+      rlNoRetryErr = err
+    }
+    assert.equal((rlNoRetryErr as { code?: string })?.code, 'rate_limited')
+    assert.equal((rlNoRetryErr as { retryAfterMs?: number })?.retryAfterMs, undefined)
+
+    await mounted.unmount()
+  })
+
+  test('X2-02: 200 KiB & 10 MiB upload + readback through strict bridge stay <= 65,536 B / <= 1,048,576 B and match byte-for-byte without starving autosave', async () => {
+    const storedImages = new Map<string, Uint8Array>()
+    const pendingUploads = new Map<string, Uint8Array[]>()
+    let idSeq = 0
+
+    const mounted = await mountController({
+      locale: 'en',
+      generateThumb: async () => bytesToBase64(new Uint8Array(MAX_THUMB_BYTES).fill(0xab)),
+      requests: {
+        shown: { ok: true },
+        imageWrite: (input: {
+          uploadId: string
+          seq: number
+          dataB64: string
+          last: boolean
+          w?: number
+          h?: number
+        }) => {
+          const decoded = base64ToBytes(input.dataB64)
+          const arr = pendingUploads.get(input.uploadId) ?? []
+          arr.push(decoded)
+          pendingUploads.set(input.uploadId, arr)
+          if (!input.last) {
+            return { ok: true }
+          }
+          pendingUploads.delete(input.uploadId)
+          const total = arr.reduce((sum, c) => sum + c.byteLength, 0)
+          const merged = new Uint8Array(total)
+          let offset = 0
+          for (const c of arr) {
+            merged.set(c, offset)
+            offset += c.byteLength
+          }
+          idSeq += 1
+          const id = String(idSeq).padStart(32, 'a')
+          storedImages.set(id, merged)
+          return {
+            ok: true,
+            image: {
+              id,
+              mime: 'image/png',
+              bytes: total,
+              w: input.w ?? 1920,
+              h: input.h ?? 1080,
+              sha256: String(idSeq).padStart(64, 'b')
+            }
+          }
+        },
+        imageRead: (input: { id: string; kind: 'thumb' | 'full'; offset: number }) => {
+          const data = storedImages.get(input.id)
+          if (!data) return { ok: false, reason: 'missing' }
+          if (input.kind === 'thumb') return { ok: false, reason: 'missing' }
+          const end = Math.min(input.offset + IMAGE_READ_CHUNK_BYTES, data.byteLength)
+          const slice = data.subarray(input.offset, end)
+          return {
+            ok: true,
+            dataB64: bytesToBase64(slice),
+            done: end >= data.byteLength,
+            mime: 'image/png'
+          }
+        },
+        thumbWrite: (input: { id: string; dataB64: string }) => {
+          const raw = base64ToBytes(input.dataB64)
+          if (raw.byteLength > MAX_THUMB_BYTES) {
+            return { ok: false, reason: 'too_big' }
+          }
+          return { ok: true }
+        }
+      }
+    })
+
+    // 1) 200 KiB upload + thumbWrite (44 KiB) + readback in single window
+    const img200k = makeIncomingPng(200 * 1024, 0x31, 800, 600)
+    await mounted.controller.addImagesToComposer([img200k])
+    await mounted.controller.settled()
+
+    assert.equal(mounted.controller.getState().composerImages.length, 1)
+    const id200k = mounted.controller.getState().composerImages[0].id
+    assert.deepEqual(storedImages.get(id200k), img200k.bytes)
+
+    // Clear composer images and advance past first window before 10 MiB test
+    await mounted.controller.removeComposerImage(id200k)
+    await mounted.clock.advance(UPLOAD_RATE_LIMIT_WINDOW_MS + 100)
+
+    // 2) Full 10 MiB (10,485,760 B -> 228 chunks of 45 KiB) upload while autosaving composer concurrently!
+    const img10m = makeIncomingPng(MAX_IMAGE_BYTES, 0x55, 3840, 2160)
+    const expectedChunks = Math.ceil(MAX_IMAGE_BYTES / IMAGE_WRITE_CHUNK_BYTES)
+    assert.equal(expectedChunks, 228)
+
+    let upload10mDone = false
+    const upload10mPromise = mounted.controller
+      .addImagesToComposer([img10m])
+      .finally(() => {
+        upload10mDone = true
+      })
+    // Drain enough microtasks for the first 100 chunks to hit the throttle timer
+    await flushMicrotasks(600)
+
+    // While upload is throttled after first 100 chunks, type in composer and trigger autosave!
+    assert.equal(mounted.controller.getState().composerUploadingCount, 1)
+    assert.equal(upload10mDone, false, '10 MiB upload should be throttled across windows')
+    mounted.controller.onComposerChange('Draft typed during 10 MiB upload')
+    await mounted.clock.advance(AUTO_SAVE_DEBOUNCE_MS + 50)
+    assert.equal(
+      mounted.controller.getState().composerSaveState,
+      'saved',
+      'autosave must succeed immediately during large upload without hitting rate_limited'
+    )
+    assert.equal(mounted.bridge.stats.rateLimitHits, 0)
+
+    // Advance virtual clock across remaining throttle windows until 10 MiB upload completes
+    for (let step = 0; step < 10 && !upload10mDone; step += 1) {
+      await flushMicrotasks(600)
+      if (upload10mDone) break
+      await mounted.clock.advance(UPLOAD_RATE_LIMIT_WINDOW_MS + 10)
+      await flushMicrotasks(600)
+    }
+    await upload10mPromise
+    await mounted.controller.settled()
+
+    assert.equal(mounted.controller.getState().composerImages.length, 1)
+    const id10m = mounted.controller.getState().composerImages[0].id
+    const stored10m = storedImages.get(id10m)!
+    assert.equal(stored10m.byteLength, MAX_IMAGE_BYTES)
+    assert.equal(stored10m[0], img10m.bytes[0])
+    assert.equal(stored10m[MAX_IMAGE_BYTES - 1], img10m.bytes[MAX_IMAGE_BYTES - 1])
+    assert.equal(stored10m[5_000_000], img10m.bytes[5_000_000])
+
+    // Readback 10 MiB via loadFullImage (using 512 KiB worker chunks -> 20 chunks, all <= 1 MiB)
+    await mounted.clock.advance(UPLOAD_RATE_LIMIT_WINDOW_MS + 10)
+    // Open viewer or call loadFullImage on a fresh controller so cache is cold
+    const coldMounted = await mountController({
+      locale: 'en',
+      requests: {
+        shown: { ok: true },
+        imageRead: (input: { id: string; kind: 'thumb' | 'full'; offset: number }) => {
+          const data = storedImages.get(input.id)
+          if (!data) return { ok: false, reason: 'missing' }
+          const end = Math.min(input.offset + IMAGE_READ_CHUNK_BYTES, data.byteLength)
+          return {
+            ok: true,
+            dataB64: bytesToBase64(data.subarray(input.offset, end)),
+            done: end >= data.byteLength,
+            mime: 'image/png'
+          }
+        }
+      }
+    })
+    const loaded10m = await coldMounted.controller.loadFullImage(id10m)
+    assert.ok(loaded10m)
+    assert.equal(loaded10m.bytes.byteLength, MAX_IMAGE_BYTES)
+    for (let i = 0; i < MAX_IMAGE_BYTES; i += 4093) {
+      assert.equal(loaded10m.bytes[i], img10m.bytes[i], `byte mismatch at ${i}`)
+    }
+    assert.equal(loaded10m.bytes[MAX_IMAGE_BYTES - 1], img10m.bytes[MAX_IMAGE_BYTES - 1])
+
+    // Assert every single outbound message <= 65,536 B, every reply <= 1,048,576 B, zero rateLimitHits, upload <= 100/10s!
+    assert.ok(mounted.bridge.stats.maxMessageBytes <= ORCA_PANEL_MESSAGE_MAX_BYTES)
+    assert.ok(
+      mounted.bridge.stats.maxMessageBytesFor({ action: 'plugin.request', name: 'imageWrite' }) <=
+        ORCA_PANEL_MESSAGE_MAX_BYTES
+    )
+    assert.ok(
+      mounted.bridge.stats.maxMessageBytesFor({ action: 'plugin.request', name: 'thumbWrite' }) <=
+        ORCA_PANEL_MESSAGE_MAX_BYTES
+    )
+    assert.ok(coldMounted.bridge.stats.maxResultBytes <= ORCA_PANEL_RESULT_MAX_BYTES)
+    assert.ok(
+      coldMounted.bridge.stats.maxResultBytesFor('imageRead') <= ORCA_PANEL_RESULT_MAX_BYTES
+    )
+    assert.equal(mounted.bridge.stats.tooLargeHits, 0)
+    assert.equal(mounted.bridge.stats.rateLimitHits, 0)
+    assert.equal(coldMounted.bridge.stats.tooLargeResultHits, 0)
+
+    // Verify imageWrite messages never exceed UPLOAD_RATE_LIMIT_MAX (100) in any 10s window
+    const writeTimes = mounted.bridge.stats.messages
+      .filter((m) => m.action === 'plugin.request' && m.name === 'imageWrite')
+      .map((m) => m.at)
+    let peakWrites = 0
+    for (let r = 0, l = 0; r < writeTimes.length; r += 1) {
+      while (writeTimes[r] - writeTimes[l] >= UPLOAD_RATE_LIMIT_WINDOW_MS) l += 1
+      if (r - l + 1 > peakWrites) peakWrites = r - l + 1
+    }
+    assert.ok(peakWrites <= UPLOAD_RATE_LIMIT_MAX, `peak writes ${peakWrites} exceeded ${UPLOAD_RATE_LIMIT_MAX}`)
+
+    await coldMounted.unmount()
+    await mounted.unmount()
+  })
+
+  test('X2-03: bounded rate_limited backoff retries with retryAfterMs, missing-retryAfterMs 1000ms fallback, clamping, max-retry cap, and clean dispose abort', async () => {
+    // 1) imageWrite + imageRead + thumbWrite succeed after rate_limited WITH & WITHOUT retryAfterMs
+    let writeCalls = 0
+    let readCalls = 0
+    let thumbCalls = 0
+    const writeTimes: number[] = []
+    const readTimes: number[] = []
+    const sampleImg = makeSampleImage('c')
+    const samplePng = makePngBytes(128, 0x77)
+
+    const mounted = await mountController({
+      locale: 'en',
+      generateThumb: async () => bytesToBase64(new Uint8Array(64).fill(0x22)),
+      requests: {
+        shown: { ok: true },
+        imageWrite: () => {
+          writeCalls += 1
+          writeTimes.push(mounted.clock.now())
+          if (writeCalls === 1) {
+            // Explicit retryAfterMs = 2500
+            throw makePanelBridgeError('rate_limited', 'rate limit exceeded', 2500)
+          }
+          if (writeCalls === 2) {
+            // Missing retryAfterMs (like Orca main) -> fallback 1000 ms
+            throw makePanelBridgeError('rate_limited', 'rate limit exceeded')
+          }
+          if (writeCalls === 3) {
+            // Clamped low (10 -> 100 ms)
+            throw makePanelBridgeError('rate_limited', 'rate limit exceeded', 10)
+          }
+          return { ok: true, image: sampleImg }
+        },
+        imageRead: () => {
+          readCalls += 1
+          readTimes.push(mounted.clock.now())
+          if (readCalls === 1) {
+            // Clamped high (99999 -> 11000 ms)
+            throw makePanelBridgeError('rate_limited', 'rate limit exceeded', 99_999)
+          }
+          return {
+            ok: true,
+            dataB64: bytesToBase64(samplePng),
+            done: true,
+            mime: 'image/png'
+          }
+        },
+        thumbWrite: () => {
+          thumbCalls += 1
+          if (thumbCalls === 1) {
+            throw makePanelBridgeError('rate_limited', 'rate limit exceeded')
+          }
+          return { ok: true }
+        }
+      }
+    })
+
+    const upPromise = mounted.controller.addImagesToComposer([makeIncomingPng(128, 0x77)])
+    await flushMicrotasks()
+    assert.equal(writeCalls, 1)
+
+    // First retry waits 2500 ms
+    await mounted.clock.advance(2499)
+    assert.equal(writeCalls, 1)
+    await mounted.clock.advance(1)
+    assert.equal(writeCalls, 2)
+
+    // Second retry (no retryAfterMs) waits default 1000 ms
+    await mounted.clock.advance(RATE_LIMIT_DEFAULT_RETRY_MS - 1)
+    assert.equal(writeCalls, 2)
+    await mounted.clock.advance(1)
+    assert.equal(writeCalls, 3)
+
+    // Third retry (10 ms clamped to 100 ms) waits 100 ms -> succeeds!
+    await mounted.clock.advance(RATE_LIMIT_MIN_RETRY_MS - 1)
+    assert.equal(writeCalls, 3)
+    await mounted.clock.advance(1)
+    await upPromise
+
+    // Advance 1000 ms so thumbWrite's fallback retry also succeeds
+    await mounted.clock.advance(RATE_LIMIT_DEFAULT_RETRY_MS)
+    await mounted.controller.settled()
+
+    assert.equal(writeCalls, 4)
+    assert.equal(thumbCalls, 2)
+    assert.equal(mounted.controller.getState().composerImages.length, 1)
+
+    // imageRead clamped high (99,999 -> 11,000 ms)
+    const readPromise = mounted.controller.loadFullImage('d'.repeat(32))
+    await flushMicrotasks()
+    assert.equal(readCalls, 1)
+    await mounted.clock.advance(RATE_LIMIT_MAX_RETRY_MS - 1)
+    assert.equal(readCalls, 1)
+    await mounted.clock.advance(1)
+    const loaded = await readPromise
+    assert.ok(loaded)
+    assert.equal(readCalls, 2)
+    assert.deepEqual(Array.from(loaded.bytes), Array.from(samplePng))
+
+    await mounted.unmount()
+
+    // 2) Exhausting RATE_LIMIT_MAX_RETRIES (5 retries -> 6 attempts total) stops cleanly & sets imageSaveFailed
+    let exhaustAttempts = 0
+    const mountedExhaust = await mountController({
+      locale: 'en',
+      requests: {
+        shown: { ok: true },
+        imageWrite: () => {
+          exhaustAttempts += 1
+          throw makePanelBridgeError('rate_limited', 'always rate limited', 200)
+        }
+      }
+    })
+    const exhaustPromise = mountedExhaust.controller.addImagesToComposer([makeIncomingPng(64, 0x11)])
+    for (let i = 0; i < RATE_LIMIT_MAX_RETRIES + 2; i += 1) {
+      await mountedExhaust.clock.advance(250)
+    }
+    await exhaustPromise
+    assert.equal(exhaustAttempts, RATE_LIMIT_MAX_RETRIES + 1)
+    assert.equal(mountedExhaust.controller.getState().composerNotice?.kind, 'imageSaveFailed')
+    await mountedExhaust.unmount()
+
+    // 3) dispose() while sleeping in rate_limited backoff aborts immediately with zero leaked timers
+    let disposeAttempts = 0
+    const mountedDispose = await mountController({
+      locale: 'en',
+      requests: {
+        shown: { ok: true },
+        imageWrite: () => {
+          disposeAttempts += 1
+          throw makePanelBridgeError('rate_limited', 'wait long', 5000)
+        }
+      }
+    })
+    const disposeUpload = mountedDispose.controller.addImagesToComposer([makeIncomingPng(64, 0x11)])
+    await flushMicrotasks()
+    assert.equal(disposeAttempts, 1)
+    await mountedDispose.unmount()
+    await disposeUpload
+    assert.equal(disposeAttempts, 1)
+    assert.equal(mountedDispose.clock.pendingCount(), 0)
+  })
+
+  test('X2-04: diagnostic console.warn logs error codes/reasons only with ZERO draft text, base64, or paths', async () => {
+    const warnings: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '))
+    }
+
+    const secretDraft = 'TOP_SECRET_DRAFT_CONTENT_X2'
+    const secretBytes = makePngBytes(96, 0x4a)
+    const secretB64 = bytesToBase64(secretBytes)
+    const secretPath = '/Users/secret/Library/Application Support/On Deck/images/abc.png'
+    let failStorageSet = false
+
+    try {
+      const mounted = await mountController({
+        locale: 'en',
+        generateThumb: async () => secretB64,
+        results: {
+          'storage.set': () => {
+            if (failStorageSet) {
+              throw makePanelBridgeError('too_large', `too_large at ${secretPath} ${secretDraft}`)
+            }
+            return undefined
+          }
+        },
+        requests: {
+          shown: { ok: true },
+          imageWrite: (input: { seq: number }) => {
+            if (input.seq === 0 && warnings.length === 0) {
+              throw makePanelBridgeError('too_large', `payload too large ${secretPath} ${secretB64}`)
+            }
+            if (warnings.length === 1) {
+              return { ok: false, reason: 'bad_image' }
+            }
+            return { ok: true, image: makeSampleImage('e') }
+          },
+          imageRead: () => ({ ok: false, reason: 'missing' }),
+          thumbWrite: () => ({ ok: false, reason: 'too_big' })
+        }
+      })
+
+      // 1) imageWrite throws too_large
+      await mounted.controller.addImagesToComposer([{ bytes: secretBytes, mime: 'image/png', w: 32, h: 32 }])
+      // 2) imageWrite returns { ok: false, reason: 'bad_image' }
+      await mounted.controller.addImagesToComposer([{ bytes: secretBytes, mime: 'image/png', w: 32, h: 32 }])
+      // 3) imageWrite succeeds -> thumbWrite returns { ok: false, reason: 'too_big' }
+      await mounted.controller.addImagesToComposer([{ bytes: secretBytes, mime: 'image/png', w: 32, h: 32 }])
+      await mounted.controller.settled()
+      // 4) imageRead returns { ok: false, reason: 'missing' }
+      await mounted.controller.loadFullImage('f'.repeat(32))
+      // 5) storage.set fails on compose & drafts
+      failStorageSet = true
+      mounted.controller.onComposerChange(secretDraft)
+      await mounted.clock.advance(AUTO_SAVE_DEBOUNCE_MS + 10)
+      await mounted.controller.settled()
+      await mounted.controller.park()
+
+      const joined = warnings.join('\n')
+      assert.match(joined, /on-deck imageWrite request failed: code=too_large seq=0 rawBytes=96/)
+      assert.match(joined, /on-deck imageWrite rejected: reason=bad_image seq=0/)
+      assert.match(joined, /on-deck thumbWrite failed: reason=too_big/)
+      assert.match(joined, /on-deck imageRead failed: reason=missing kind=full offset=0/)
+      assert.match(joined, /on-deck storage\.set failed: key=compose code=too_large/)
+      assert.match(joined, /on-deck storage\.set failed: key=drafts code=too_large/)
+
+      // Zero sensitive leaks!
+      assert.equal(joined.includes(secretDraft), false)
+      assert.equal(joined.includes(secretB64), false)
+      assert.equal(joined.includes(secretPath), false)
+
+      await mounted.unmount()
+    } finally {
+      console.warn = origWarn
+    }
   })
 })
