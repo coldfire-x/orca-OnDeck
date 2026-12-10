@@ -21,6 +21,15 @@ function assertClean(view: TestPanel, label = ''): void {
   assert.deepEqual(view.refusals, [], `expected no refusals${suffix}`)
 }
 
+function nonLocaleSetCalls(host: { callsOf(method: string): unknown[] }): {
+  key: string
+  value: unknown
+}[] {
+  return (host.callsOf('storage.set') as { key: string; value: unknown }[]).filter(
+    (entry) => entry.key !== 'uiLocale'
+  )
+}
+
 function makeDraft(
   id: string,
   text: string,
@@ -121,7 +130,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     assert.equal(view.find({ testId: 'load-error' }), null)
     assert.equal(view.find({ testId: 'composer' })?.disabled, false)
     assert.ok(view.find({ testId: 'empty-state' }))
-    assert.deepEqual(host.callsOf('storage.set'), [])
+    assert.deepEqual(nonLocaleSetCalls(host), [])
 
     await view.unmount()
   })
@@ -137,7 +146,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     const viewOk = await mount(panel, { host: hostOk, locale: 'zh-CN' })
     assertClean(viewOk, 'P-03 backup ok')
 
-    const setCalls = hostOk.callsOf('storage.set') as { key: string; value: unknown }[]
+    const setCalls = nonLocaleSetCalls(hostOk)
     assert.equal(setCalls.length, 2, 'should write backup first, then reset drafts')
     assert.match(setCalls[0].key, /^drafts\.backup\.\d+/)
     assert.deepEqual(setCalls[0].value, { v: 9 })
@@ -157,7 +166,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     })
     const viewNull = await mount(panel, { host: hostNull, locale: 'zh-CN' })
     assertClean(viewNull, 'P-03 explicit null')
-    const nullSetCalls = hostNull.callsOf('storage.set') as { key: string; value: unknown }[]
+    const nullSetCalls = nonLocaleSetCalls(hostNull)
     assert.equal(nullSetCalls.length, 2)
     assert.match(nullSetCalls[0].key, /^drafts\.backup\.\d+/)
     assert.equal(nullSetCalls[0].value, null)
@@ -196,10 +205,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     })
     const viewCompose = await mount(panel, { host: hostCorruptCompose, locale: 'zh-CN' })
     assertClean(viewCompose, 'P-03 corrupt compose')
-    const composeSetCalls = hostCorruptCompose.callsOf('storage.set') as {
-      key: string
-      value: unknown
-    }[]
+    const composeSetCalls = nonLocaleSetCalls(hostCorruptCompose)
     assert.equal(composeSetCalls.length, 2)
     assert.match(composeSetCalls[0].key, /^compose\.backup\.\d+/)
     assert.equal(composeSetCalls[0].value, 'corrupt-compose-string')
@@ -219,8 +225,10 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     assert.equal(view.find({ testId: 'park-button' })?.disabled, true)
     assert.ok(view.find({ text: msg.emptyState }))
     assert.ok(view.find({ text: msg.composerHintEmpty }))
-    assert.deepEqual(host.callsOf('storage.set'), [], 'empty install must not write or backup')
-    assert.deepEqual(view.persisted.storage, {})
+    assert.deepEqual(nonLocaleSetCalls(host), [], 'empty install must not write drafts/compose or backup')
+    assert.equal(view.persisted.storage.drafts, undefined)
+    assert.equal(view.persisted.storage.compose, undefined)
+    assert.deepEqual(view.persisted.storage.uiLocale, { v: 1, locale: 'zh-CN' })
 
     await view.unmount()
   })
@@ -437,7 +445,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
 
     assertClean(viewB, 'P-10 rejected')
     assert.ok(viewB.find({ testId: 'copy-failed-callout-d-1' }))
-    assert.equal(hostReject.callsOf('storage.set').length, 0)
+    assert.equal(nonLocaleSetCalls(hostReject).length, 0)
 
     await viewB.press({ testId: 'cancel-manual-copy-d-1' })
     await viewB.settled()
@@ -445,7 +453,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     assertClean(viewB, 'P-10 cancel')
     assert.equal(viewB.find({ testId: 'copy-failed-callout-d-1' }), null)
     assert.equal(viewB.find({ testId: 'copied-badge-d-1' }), null)
-    assert.equal(hostReject.callsOf('storage.set').length, 0)
+    assert.equal(nonLocaleSetCalls(hostReject).length, 0)
     const savedB = hostReject.data().storage.drafts as {
       items: { text: string; copiedAt?: number }[]
     }
@@ -467,14 +475,15 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     })
 
     const view = await mount(panel, { host, locale: 'zh-CN' })
-    assert.equal(host.callsOf('storage.set').length, 0)
+    assert.equal(nonLocaleSetCalls(host).length, 0)
 
     await view.press({ testId: 'delete-button-d-2' })
     await view.settled()
 
     assertClean(view, 'P-11 after delete')
     // Must be EXACTLY ONE write for drafts updating items & deleted atomically!
-    assert.equal(host.callsOf('storage.set').length, 1)
+    assert.equal(nonLocaleSetCalls(host).length, 1)
+    assert.equal(nonLocaleSetCalls(host)[0].key, 'drafts')
 
     const afterDelete = view.persisted.storage.drafts as {
       items: { id: string }[]
@@ -535,7 +544,8 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
 
     assertClean(view, 'P-12 cleared')
     // Must be EXACTLY ONE write for drafts!
-    assert.equal(host.callsOf('storage.set').length, 1)
+    assert.equal(nonLocaleSetCalls(host).length, 1)
+    assert.equal(nonLocaleSetCalls(host)[0].key, 'drafts')
 
     assert.equal(view.find({ testId: 'clear-copied-button' }), null)
     const notice = view.find({ testId: 'top-notice' })
@@ -921,8 +931,15 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
 
     assertClean(view, 'P-19 after events')
     assert.equal(host.calls.length, callsBefore, 'no extra host calls on theme/visibility/rerender')
-    assert.deepEqual(host.callsOf('storage.set'), [])
-    assert.deepEqual(host.callsOf('plugin.request'), [])
+    assert.deepEqual(nonLocaleSetCalls(host), [])
+    const copyRequests = (host.callsOf('plugin.request') as { name: string }[]).filter(
+      (req) => req.name === 'copy'
+    )
+    assert.deepEqual(copyRequests, [])
+    const shownRequests = (host.callsOf('plugin.request') as { name: string }[]).filter(
+      (req) => req.name === 'shown'
+    )
+    assert.equal(shownRequests.length, 1, 'shown should only fire once on setup, never on setVisible')
 
     await view.unmount()
   })
@@ -1159,7 +1176,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     const view = await mount(panel, { host, locale: 'zh-CN' })
 
     await view.type({ testId: 'composer' }, '未满一秒就卸载的顶部草稿')
-    assert.equal(host.callsOf('storage.set').length, 0, 'debounce timer should not have fired yet')
+    assert.equal(nonLocaleSetCalls(host).length, 0, 'debounce timer should not have fired yet')
 
     // Unmount BEFORE AUTO_SAVE_DEBOUNCE_MS elapses.
     await view.unmount()
@@ -1197,7 +1214,7 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
 
     await view.press({ testId: 'draft-body-d-1' })
     await view.type({ testId: 'edit-textarea-d-1' }, '·卸载前新字')
-    assert.equal(host.callsOf('storage.set').length, 0, 'edit debounce timer should not have fired yet')
+    assert.equal(nonLocaleSetCalls(host).length, 0, 'edit debounce timer should not have fired yet')
 
     // Unmount BEFORE AUTO_SAVE_DEBOUNCE_MS elapses.
     await view.unmount()
@@ -1502,5 +1519,875 @@ describe('On Deck panel (P-01 ~ P-22)', () => {
     assert.equal(firstFailView.find({ testId: 'composer-save-error' }), null)
     assert.equal(firstFailView.find({ testId: 'parked-count' })?.text, '0')
     await firstFailView.unmount()
+  })
+})
+
+describe('On Deck v0.2 panel (P2-01 ~ P2-05 & inbox merge)', () => {
+  test('P2-01: worker-parked inbox draft merges on mount and live, and supports copy, edit, delete, undo, and restore', async () => {
+    const copyCalls: { text: string }[] = []
+    const workerParkKey = `inbox.${NOW}-w-park-1`
+    const liveParkKey = `inbox.${NOW + 1000}-w-park-2`
+
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-existing', '原有草稿', NOW - 10 * MIN)]),
+        [workerParkKey]: {
+          v: 1,
+          op: 'park',
+          id: 'w-park-1',
+          text: '来自状态栏停放的第一条草稿\n含中文和 emoji 😀',
+          at: NOW
+        }
+      },
+      requests: {
+        shown: { ok: true },
+        copy: (input) => {
+          copyCalls.push(input)
+          return { ok: true }
+        }
+      }
+    })
+
+    let peerStorage!: OrcaWorkerApi['storage']
+    const peer = await mountWorker(
+      {
+        default: (orca) => {
+          peerStorage = orca.storage
+        }
+      },
+      { host, commands: [] }
+    )
+
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+    assertClean(view, 'P2-01 mount merge')
+
+    // Pre-existing worker inbox key is merged into drafts and deleted.
+    assert.equal(view.find({ testId: 'parked-count' })?.text, '2')
+    assert.equal(view.persisted.storage[workerParkKey], undefined, 'merged inbox key must be deleted')
+    const afterMount = view.persisted.storage.drafts as {
+      items: { id: string; text: string; parkedAt: number; copiedAt?: number }[]
+    }
+    assert.deepEqual(
+      afterMount.items.map((i) => i.id),
+      ['w-park-1', 'd-existing']
+    )
+
+    // Live worker inbox park arrives via storage.onDidChange while panel is mounted.
+    await peerStorage.set(liveParkKey, {
+      v: 1,
+      op: 'park',
+      id: 'w-park-2',
+      text: '第二条实时状态栏草稿',
+      at: NOW + 1000
+    })
+    await view.settled()
+    assertClean(view, 'P2-01 live merge')
+    assert.equal(view.find({ testId: 'parked-count' })?.text, '3')
+    assert.equal(view.persisted.storage[liveParkKey], undefined, 'live inbox key must be deleted')
+
+    // Copy worker-parked draft (P-09 assertions).
+    await view.press({ testId: 'copy-button-w-park-1' })
+    await view.settled()
+    assertClean(view, 'P2-01 copy')
+    assert.equal(copyCalls.length, 1)
+    assert.equal(copyCalls[0].text, '来自状态栏停放的第一条草稿\n含中文和 emoji 😀')
+    assert.equal(view.find({ testId: 'copied-badge-w-park-1' })?.text, '已复制 · 刚刚')
+
+    // Edit worker-parked draft (P-15 / P-16 assertions: order kept, copiedAt cleared).
+    await view.press({ testId: 'draft-body-w-park-1' })
+    await view.type({ testId: 'edit-textarea-w-park-1' }, '·已编辑')
+    await view.press({ testId: 'collapse-button-w-park-1' })
+    await view.settled()
+    assertClean(view, 'P2-01 edit')
+    assert.equal(view.find({ testId: 'copied-badge-w-park-1' }), null)
+    const afterEdit = view.persisted.storage.drafts as {
+      items: { id: string; text: string; parkedAt: number }[]
+    }
+    assert.deepEqual(
+      afterEdit.items.map((i) => i.id),
+      ['w-park-2', 'w-park-1', 'd-existing']
+    )
+    assert.equal(afterEdit.items[1].text, '来自状态栏停放的第一条草稿\n含中文和 emoji 😀·已编辑')
+    assert.equal(afterEdit.items[1].parkedAt, NOW)
+
+    // Delete & Undo worker-parked draft (P-11 assertions).
+    await view.press({ testId: 'delete-button-w-park-1' })
+    await view.settled()
+    assertClean(view, 'P2-01 delete')
+    assert.equal(view.find({ testId: 'parked-count' })?.text, '2')
+    assert.ok(view.find({ testId: 'undo-button' }))
+
+    await view.press({ testId: 'undo-button' })
+    await view.settled()
+    assertClean(view, 'P2-01 undo')
+    const afterUndo = view.persisted.storage.drafts as { items: { id: string }[] }
+    assert.deepEqual(
+      afterUndo.items.map((i) => i.id),
+      ['w-park-2', 'w-park-1', 'd-existing']
+    )
+
+    // Delete & Restore from Recently Deleted (P-14 assertions).
+    await view.press({ testId: 'delete-button-w-park-1' })
+    await view.settled()
+    await view.toggle({ testId: 'recently-deleted' })
+    await view.settled()
+    await view.press({ testId: 'restore-button-w-park-1' })
+    await view.settled()
+    assertClean(view, 'P2-01 restore')
+    const afterRestore = view.persisted.storage.drafts as {
+      items: { id: string; copiedAt?: number }[]
+      deleted: { id: string }[]
+    }
+    assert.equal(afterRestore.items[0].id, 'w-park-1')
+    assert.equal(afterRestore.items[0].copiedAt, undefined)
+    assert.deepEqual(afterRestore.deleted, [])
+
+    await view.unmount()
+    await peer.deactivate()
+  })
+
+  test('P2-02: worker-marked copied op displays Copied badge, counts in Clear copied, and skips edited/deleted drafts', async () => {
+    const copiedKey1 = `inbox.${NOW}-c-1`
+    const copiedKeyLive = `inbox.${NOW + 500}-c-2`
+    const copiedDeletedKey = `inbox.${NOW + 600}-c-missing`
+
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '第一条待复制草稿', NOW - 5 * MIN),
+          makeDraft('d-2', '第二条待复制草稿', NOW - 10 * MIN),
+          makeDraft('d-3', '第三条未复制草稿', NOW - 15 * MIN)
+        ]),
+        [copiedKey1]: {
+          v: 1,
+          op: 'copied',
+          id: 'd-1',
+          text: '第一条待复制草稿',
+          at: NOW - 2 * MIN
+        }
+      },
+      requests: { shown: { ok: true } }
+    })
+
+    let peerStorage!: OrcaWorkerApi['storage']
+    const peer = await mountWorker(
+      {
+        default: (orca) => {
+          peerStorage = orca.storage
+        }
+      },
+      { host, commands: [] }
+    )
+
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+    assertClean(view, 'P2-02 mount')
+
+    // d-1 has Copied badge from inbox op and Clear copied shows (1).
+    const badge1 = view.find({ testId: 'copied-badge-d-1' })
+    assert.ok(badge1)
+    assert.ok(badge1.text.startsWith('已复制 · '))
+    assert.equal(view.find({ testId: 'clear-copied-button' })?.text, '清除已复制（1）')
+    assert.equal(view.persisted.storage[copiedKey1], undefined)
+
+    // Live copied op marks d-2 as copied -> Clear copied becomes (2).
+    await peerStorage.set(copiedKeyLive, {
+      v: 1,
+      op: 'copied',
+      id: 'd-2',
+      text: '第二条待复制草稿',
+      at: NOW
+    })
+    await view.settled()
+    assertClean(view, 'P2-02 live copied')
+    assert.ok(view.find({ testId: 'copied-badge-d-2' }))
+    assert.equal(view.find({ testId: 'clear-copied-button' })?.text, '清除已复制（2）')
+    assert.equal(view.persisted.storage[copiedKeyLive], undefined)
+
+    // Stale copied op for a non-existent/deleted item is a safe no-op and deletes inbox key.
+    const draftsWritesBefore = nonLocaleSetCalls(host).filter((c) => c.key === 'drafts').length
+    await peerStorage.set(copiedDeletedKey, {
+      v: 1,
+      op: 'copied',
+      id: 'd-nonexistent',
+      text: '不存在的草稿',
+      at: NOW + 600
+    })
+    await view.settled()
+    assertClean(view, 'P2-02 noop copied')
+    assert.equal(view.persisted.storage[copiedDeletedKey], undefined)
+    assert.equal(
+      nonLocaleSetCalls(host).filter((c) => c.key === 'drafts').length,
+      draftsWritesBefore,
+      'no-op inbox entry must not cause redundant drafts write'
+    )
+
+    // Clear copied clears both worker-marked drafts cleanly.
+    await view.press({ testId: 'clear-copied-button' })
+    await view.settled()
+    assertClean(view, 'P2-02 clear copied')
+    assert.equal(view.find({ testId: 'parked-count' })?.text, '1')
+    assert.equal(view.find({ testId: 'clear-copied-button' }), null)
+    const afterClear = view.persisted.storage.drafts as {
+      items: { id: string }[]
+      deleted: { id: string }[]
+    }
+    assert.deepEqual(
+      afterClear.items.map((i) => i.id),
+      ['d-3']
+    )
+    assert.deepEqual(
+      afterClear.deleted.map((d) => d.id),
+      ['d-1', 'd-2']
+    )
+
+    await view.unmount()
+    await peer.deactivate()
+  })
+
+  test('P2-03: setup sends shown once, responds to ping with current visibility, ignores setVisible changes and shown failures', async () => {
+    const shownCalls: { visible: boolean }[] = []
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '测试草稿', NOW - 5 * MIN)])
+      },
+      requests: {
+        shown: (input) => {
+          shownCalls.push(input)
+          return { ok: true }
+        }
+      }
+    })
+
+    // Part A: visible=true on mount, ping responds, setVisible does NOT send shown.
+    const view = await mount(panel, { host, locale: 'zh-CN', visible: true })
+    assertClean(view, 'P2-03 mount visible=true')
+    assert.deepEqual(shownCalls, [{ visible: true }])
+
+    // Visibility changes alone must NOT trigger shown (31 §17 & P2-03).
+    await view.setVisible(false)
+    await view.setVisible(true)
+    await view.setVisible(false)
+    await view.settled()
+    assert.deepEqual(shownCalls, [{ visible: true }], 'setVisible must NOT send shown')
+
+    // Worker ping triggers shown with current ctx.visible (false).
+    await view.post('ping', {})
+    await view.settled()
+    assertClean(view, 'P2-03 ping while hidden')
+    assert.deepEqual(shownCalls, [{ visible: true }, { visible: false }])
+
+    // Switch back to visible=true (still no shown), then ping again -> visible=true.
+    await view.setVisible(true)
+    await view.settled()
+    assert.equal(shownCalls.length, 2)
+    await view.post('ping', {})
+    await view.settled()
+    assertClean(view, 'P2-03 ping while visible')
+    assert.deepEqual(shownCalls, [{ visible: true }, { visible: false }, { visible: true }])
+    await view.unmount()
+
+    // Part B: mounted with visible=false sends { visible: false } on setup.
+    const hiddenCalls: { visible: boolean }[] = []
+    const hiddenHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {},
+      requests: {
+        shown: (input) => {
+          hiddenCalls.push(input)
+          return { ok: true }
+        }
+      }
+    })
+    const hiddenView = await mount(panel, { host: hiddenHost, locale: 'zh-CN', visible: false })
+    assertClean(hiddenView, 'P2-03 mount visible=false')
+    assert.deepEqual(hiddenCalls, [{ visible: false }])
+    await hiddenView.unmount()
+
+    // Part C: shown request failure is silently ignored and panel stays clean.
+    const failHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '即使 shown 失败也正常渲染', NOW - MIN)])
+      },
+      requests: {
+        shown: () => {
+          throw hostError('timeout', 'Worker unavailable')
+        }
+      }
+    })
+    const failView = await mount(panel, { host: failHost, locale: 'zh-CN', visible: true })
+    await failView.post('ping', {})
+    await failView.settled()
+    assertClean(failView, 'P2-03 shown rejected')
+    assert.equal(failView.find({ testId: 'parked-count' })?.text, '1')
+    assert.equal(failView.find({ testId: 'load-error' }), null)
+    assert.equal(failView.find({ testId: 'top-notice' }), null)
+    await failView.unmount()
+  })
+
+  test('P2-04: worker-parked refresh scenario merges cleanly on mount and panel enforces UTF-16 clamping', async () => {
+    // Verify the exact p2_worker_parked_refresh scenario setup renders merged worker draft cleanly.
+    const refreshHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '原有停放草稿', NOW - 14 * MIN)]),
+        [`inbox.${NOW}-w-park-1`]: {
+          v: 1,
+          op: 'park',
+          id: 'w-park-1',
+          text: '从状态栏停放的剪贴板草稿，打开面板后已自动合并到列表顶部。',
+          at: NOW
+        }
+      },
+      requests: { shown: { ok: true } }
+    })
+    const refreshView = await mount(panel, { host: refreshHost, locale: 'zh-CN' })
+    assertClean(refreshView, 'P2-04 worker parked refresh')
+    assert.equal(refreshView.find({ testId: 'parked-count' })?.text, '2')
+    assert.ok(refreshView.find({ text: /从状态栏停放的剪贴板草稿/ }))
+    assert.equal(refreshView.persisted.storage[`inbox.${NOW}-w-park-1`], undefined)
+    await refreshView.unmount()
+
+    // UTF-16 clamping in panel composer: 2,500 😀 = 5,000 UTF-16 units; 2,501st 😀 must not split surrogate pair.
+    const emoji2500 = '😀'.repeat(2500)
+    assert.equal(emoji2500.length, MAX_DRAFT_LENGTH)
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        // Legacy v0.1.0 item with 2,600 😀 (5,200 UTF-16 units) must load without read truncation (31 §15).
+        drafts: makeDraftsStorage([makeDraft('d-legacy', '😀'.repeat(2600), NOW - 5 * MIN)])
+      },
+      requests: { shown: { ok: true } }
+    })
+
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+    assertClean(view, 'P2-04 UTF-16')
+
+    // Composer accepts 2,500 😀 and clamps 2,501st cleanly without dangling surrogate.
+    await view.type({ testId: 'composer' }, `${emoji2500}😀`)
+    const composerVal = String(view.valueOf({ testId: 'composer' }))
+    assert.equal(composerVal.length, MAX_DRAFT_LENGTH)
+    assert.equal(composerVal, emoji2500)
+
+    // Legacy v0.1.0 draft stays untruncated on load, and clamps cleanly when edited.
+    const storedBeforeEdit = view.persisted.storage.drafts as { items: { text: string }[] }
+    assert.equal(storedBeforeEdit.items[0].text.length, 5200)
+    await view.press({ testId: 'draft-body-d-legacy' })
+    await view.type({ testId: 'edit-textarea-d-legacy' }, 'x')
+    const editedVal = String(view.valueOf({ testId: 'edit-textarea-d-legacy' }))
+    assert.equal(editedVal.length, MAX_DRAFT_LENGTH)
+    assert.equal(editedVal, emoji2500)
+
+    await view.unmount()
+  })
+
+  test('P2-05: uiLocale writes on first mount, skips when unchanged, updates on locale change, repairs corrupt value, and ignores write failures', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {},
+      requests: { shown: { ok: true } }
+    })
+
+    // 1. First mount with env.locale = 'en' and no stored uiLocale -> writes once.
+    const view1 = await mount(panel, { host, locale: 'en' })
+    assertClean(view1, 'P2-05 mount 1')
+    assert.deepEqual(view1.persisted.storage.uiLocale, { v: 1, locale: 'en' })
+    const localeWrites1 = (host.callsOf('storage.set') as { key: string }[]).filter(
+      (c) => c.key === 'uiLocale'
+    )
+    assert.equal(localeWrites1.length, 1)
+    await view1.unmount()
+
+    // 2. Remount with SAME locale 'en' -> MUST NOT write uiLocale again!
+    const view2 = await mount(panel, { host, locale: 'en' })
+    assertClean(view2, 'P2-05 mount 2 same locale')
+    const localeWrites2 = (host.callsOf('storage.set') as { key: string }[]).filter(
+      (c) => c.key === 'uiLocale'
+    )
+    assert.equal(localeWrites2.length, 1, 'must not write uiLocale when unchanged')
+    await view2.unmount()
+
+    // 3. Remount with CHANGED locale 'zh-CN' -> writes once more!
+    const view3 = await mount(panel, { host, locale: 'zh-CN' })
+    assertClean(view3, 'P2-05 mount 3 changed locale')
+    assert.deepEqual(view3.persisted.storage.uiLocale, { v: 1, locale: 'zh-CN' })
+    const localeWrites3 = (host.callsOf('storage.set') as { key: string }[]).filter(
+      (c) => c.key === 'uiLocale'
+    )
+    assert.equal(localeWrites3.length, 2)
+    await view3.unmount()
+
+    // 4. Corrupt stored uiLocale -> overwritten cleanly.
+    const corruptHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: { v: 9 } as unknown as JsonValue },
+      requests: { shown: { ok: true } }
+    })
+    const viewCorrupt = await mount(panel, { host: corruptHost, locale: 'en' })
+    assertClean(viewCorrupt, 'P2-05 corrupt uiLocale')
+    assert.deepEqual(viewCorrupt.persisted.storage.uiLocale, { v: 1, locale: 'en' })
+    await viewCorrupt.unmount()
+
+    // 5. uiLocale write failure -> silently ignored, panel renders normally with zero errors.
+    const failHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-1', '正常显示草稿', NOW - MIN)])
+      },
+      requests: { shown: { ok: true } },
+      results: {
+        'storage.set': (params: { key: string }) => {
+          if (params.key === 'uiLocale') {
+            throw hostError('unavailable', 'uiLocale write failed')
+          }
+          return { ok: true }
+        }
+      }
+    })
+    const viewFail = await mount(panel, { host: failHost, locale: 'en' })
+    assertClean(viewFail, 'P2-05 write failure')
+    assert.equal(viewFail.find({ testId: 'parked-count' })?.text, '1')
+    assert.equal(viewFail.find({ testId: 'load-error' }), null)
+    assert.equal(viewFail.find({ testId: 'top-notice' }), null)
+    assert.equal(viewFail.find({ testId: 'composer-save-error' }), null)
+    await viewFail.unmount()
+  })
+
+  test('Inbox merge (D-01): write failure preserves inbox keys for retry; in-flight inbox change serializes without concurrent drafts writes', async () => {
+    const key1 = `inbox.${NOW}-w-1`
+    const key2 = `inbox.${NOW + 100}-w-2`
+
+    // Part A: Failed drafts write during merge keeps inbox key intact (ZERO deletes),
+    // so the next merge after storage recovers merges both old and new inbox entries.
+    const hostFail = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-0', '已有草稿', NOW - 10 * MIN)]),
+        uiLocale: { v: 1, locale: 'zh-CN' },
+        [key1]: { v: 1, op: 'park', id: 'w-1', text: '第一条待重试', at: NOW }
+      },
+      requests: { shown: { ok: true } },
+      results: {
+        'storage.set': (params: { key: string }) => {
+          if (params.key === 'drafts') {
+            throw hostError('unavailable', 'Disk full')
+          }
+          return { ok: true }
+        }
+      }
+    })
+
+    const viewFail = await mount(panel, { host: hostFail, locale: 'zh-CN' })
+    assertClean(viewFail, 'D-01 failed merge')
+    const draftAttempts = (hostFail.callsOf('storage.set') as { key: string }[]).filter(
+      (c) => c.key === 'drafts'
+    )
+    assert.equal(draftAttempts.length, 1, 'merge should have attempted one drafts write')
+    assert.deepEqual(
+      hostFail.callsOf('storage.delete'),
+      [],
+      'inbox key must NOT be deleted when drafts write fails'
+    )
+    assert.ok(hostFail.data().storage[key1], 'inbox key must remain in storage after write failure')
+    assert.equal(viewFail.find({ testId: 'parked-count' })?.text, '1')
+    await viewFail.unmount()
+
+    // Once storage recovers and a second inbox entry exists, next merge merges BOTH and deletes BOTH.
+    const hostRecover = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        ...(hostFail.data().storage as Record<string, JsonValue>),
+        [key2]: { v: 1, op: 'park', id: 'w-2', text: '第二条触发重试', at: NOW + 100 }
+      },
+      requests: { shown: { ok: true } }
+    })
+    const viewRecover = await mount(panel, { host: hostRecover, locale: 'zh-CN' })
+    assertClean(viewRecover, 'D-01 recovered merge')
+    assert.equal(viewRecover.persisted.storage[key1], undefined, 'first inbox key deleted on retry')
+    assert.equal(viewRecover.persisted.storage[key2], undefined, 'second inbox key deleted on retry')
+    assert.equal(viewRecover.find({ testId: 'parked-count' })?.text, '3')
+    const mergedDrafts = viewRecover.persisted.storage.drafts as { items: { id: string }[] }
+    assert.deepEqual(
+      mergedDrafts.items.map((i) => i.id),
+      ['w-2', 'w-1', 'd-0']
+    )
+    const recoverDraftWrites = nonLocaleSetCalls(hostRecover).filter((c) => c.key === 'drafts')
+    assert.equal(recoverDraftWrites.length, 1, 'both inbox entries merge in one drafts write')
+    await viewRecover.unmount()
+
+    // Part B: Second inbox change arriving while Pass 1 is in flight queues a follow-up pass
+    // instead of running concurrently (single-flight serialization).
+    const sKey1 = `inbox.${NOW}-s-1`
+    const sKey2 = `inbox.${NOW + 50}-s-2`
+    let blockNextKeys = false
+    let keysCallsAfterArm = 0
+    let releaseFirstKeys: (() => void) | null = null
+    let hostSerial!: ReturnType<typeof mockHost>
+
+    hostSerial = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([makeDraft('d-0', '基础草稿', NOW - 10 * MIN)]),
+        uiLocale: { v: 1, locale: 'zh-CN' }
+      },
+      requests: { shown: { ok: true } },
+      results: {
+        'storage.keys': async () => {
+          const snapshotKeys = Object.keys(hostSerial.data().storage)
+          if (blockNextKeys) {
+            keysCallsAfterArm += 1
+            if (keysCallsAfterArm === 1) {
+              // Suspend Pass 1 with only sKey1 in its snapshot, before sKey2 exists.
+              await new Promise<void>((resolve) => {
+                releaseFirstKeys = resolve
+              })
+            }
+          }
+          return { keys: snapshotKeys }
+        }
+      }
+    })
+
+    let peerStorageB!: OrcaWorkerApi['storage']
+    const peerB = await mountWorker(
+      {
+        default: (orca) => {
+          peerStorageB = orca.storage
+        }
+      },
+      { host: hostSerial, commands: [] }
+    )
+
+    const viewB = await mount(panel, { host: hostSerial, locale: 'zh-CN' })
+    blockNextKeys = true
+
+    // Trigger Pass 1, which snapshots keys=[..., sKey1] and suspends inside storage.keys().
+    await peerStorageB.set(sKey1, { v: 1, op: 'park', id: 's-1', text: '串行第一条', at: NOW })
+    await sleep(10)
+    assert.ok(releaseFirstKeys, 'Pass 1 should be suspended in flight')
+    assert.equal(keysCallsAfterArm, 1)
+
+    // Write sKey2 while Pass 1 is in flight -> onDidChange sets mergeInboxPending without overlapping Pass 1.
+    await peerStorageB.set(sKey2, { v: 1, op: 'park', id: 's-2', text: '串行第二条', at: NOW + 50 })
+    await sleep(10)
+    assert.equal(keysCallsAfterArm, 1, 'Pass 2 must NOT start concurrently while Pass 1 is in flight')
+    assert.equal(
+      nonLocaleSetCalls(hostSerial).filter((c) => c.key === 'drafts').length,
+      0,
+      'Pass 2 must NOT write drafts while Pass 1 is still in flight'
+    )
+
+    // Release Pass 1 -> Pass 1 merges sKey1, then pending Pass 2 runs sequentially and merges sKey2!
+    const release = releaseFirstKeys as (() => void) | null
+    assert.ok(release)
+    release()
+    await sleep(25)
+    await viewB.settled()
+
+    assertClean(viewB, 'D-01 serialized')
+    assert.equal(viewB.persisted.storage[sKey1], undefined)
+    assert.equal(viewB.persisted.storage[sKey2], undefined)
+    assert.equal(viewB.find({ testId: 'parked-count' })?.text, '3')
+    const serialDraftWrites = nonLocaleSetCalls(hostSerial).filter((c) => c.key === 'drafts')
+    assert.equal(serialDraftWrites.length, 2, 'Pass 1 and follow-up Pass 2 each write drafts sequentially')
+    assert.deepEqual(
+      ((serialDraftWrites[0].value as { items: { id: string }[] }).items).map((i) => i.id),
+      ['s-1', 'd-0']
+    )
+    assert.deepEqual(
+      ((serialDraftWrites[1].value as { items: { id: string }[] }).items).map((i) => i.id),
+      ['s-2', 's-1', 'd-0']
+    )
+    const finalB = viewB.persisted.storage.drafts as { items: { id: string }[] }
+    assert.deepEqual(
+      finalB.items.map((i) => i.id),
+      ['s-2', 's-1', 'd-0']
+    )
+
+    await viewB.unmount()
+    await peerB.deactivate()
+  })
+
+  test('Inbox merge (D-02): saves active dirty inline edit together with parked item, keeps edit box open, and skips stale copied op', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '第一条', NOW - 5 * MIN),
+          makeDraft('d-2', '第二条原文', NOW - 10 * MIN)
+        ]),
+        uiLocale: { v: 1, locale: 'zh-CN' }
+      },
+      requests: { shown: { ok: true } }
+    })
+
+    let peerStorage!: OrcaWorkerApi['storage']
+    const peer = await mountWorker(
+      {
+        default: (orca) => {
+          peerStorage = orca.storage
+        }
+      },
+      { host, commands: [] }
+    )
+
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+    const msg = getMessages('zh-CN')
+
+    // Start editing d-2 and type without waiting for the 900ms debounce.
+    await view.press({ testId: 'draft-body-d-2' })
+    await view.type({ testId: 'edit-textarea-d-2' }, '·正在编辑未保存')
+    assert.equal(view.find({ testId: 'edit-status-d-2' })?.text, msg.saving)
+    assert.equal(nonLocaleSetCalls(host).length, 0, 'debounce has not fired yet')
+
+    // Worker parks a new draft while d-2 edit is dirty.
+    const parkKey = `inbox.${NOW}-w-park`
+    await peerStorage.set(parkKey, {
+      v: 1,
+      op: 'park',
+      id: 'w-park',
+      text: '状态栏刚停放的草稿',
+      at: NOW
+    })
+    await view.settled()
+    assertClean(view, 'D-02 park during edit')
+
+    // Edit box MUST remain open with unsaved text intact, saved in the same write, timer cleared!
+    assert.ok(view.find({ testId: 'edit-textarea-d-2' }), 'edit box must stay open')
+    assert.equal(view.valueOf({ testId: 'edit-textarea-d-2' }), '第二条原文·正在编辑未保存')
+    assert.equal(view.find({ testId: 'edit-status-d-2' })?.text, msg.saved)
+    assert.equal(view.persisted.storage[parkKey], undefined)
+
+    const draftsAfterPark = view.persisted.storage.drafts as {
+      items: { id: string; text: string }[]
+    }
+    assert.deepEqual(
+      draftsAfterPark.items.map((i) => i.id),
+      ['w-park', 'd-1', 'd-2']
+    )
+    assert.equal(draftsAfterPark.items[2].text, '第二条原文·正在编辑未保存')
+
+    const draftsWritesAfterMerge = nonLocaleSetCalls(host).filter((c) => c.key === 'drafts').length
+    assert.equal(draftsWritesAfterMerge, 1, 'merge should save edit + inbox in 1 drafts write')
+
+    // Waiting past debounce must NOT trigger an extra write because timer was cleared.
+    await sleep(AUTO_SAVE_DEBOUNCE_MS + 100)
+    await view.settled()
+    assert.equal(
+      nonLocaleSetCalls(host).filter((c) => c.key === 'drafts').length,
+      1,
+      'cleared edit timer must not fire redundant write'
+    )
+
+    // Subcase B: User edits d-2 again (dirty) and worker sends a copied op for the OLD text.
+    await view.type({ testId: 'edit-textarea-d-2' }, '·二次修改')
+    const copiedOldKey = `inbox.${NOW + 200}-c-old`
+    await peerStorage.set(copiedOldKey, {
+      v: 1,
+      op: 'copied',
+      id: 'd-2',
+      text: '第二条原文·正在编辑未保存',
+      at: NOW + 200
+    })
+    await view.settled()
+    assertClean(view, 'D-02 stale copied during edit')
+    assert.ok(view.find({ testId: 'edit-textarea-d-2' }), 'edit box stays open')
+    assert.equal(view.find({ testId: 'edit-status-d-2' })?.text, msg.saved)
+    assert.equal(view.persisted.storage[copiedOldKey], undefined)
+    const draftsAfterStaleCopied = view.persisted.storage.drafts as {
+      items: { id: string; text: string; copiedAt?: number }[]
+    }
+    assert.equal(draftsAfterStaleCopied.items[2].text, '第二条原文·正在编辑未保存·二次修改')
+    assert.equal(
+      draftsAfterStaleCopied.items[2].copiedAt,
+      undefined,
+      'stale copied op must be skipped when text changed'
+    )
+
+    await view.unmount()
+    await peer.deactivate()
+  })
+
+  test('Undo with merged inbox ops (D-05 & D-06): Undo restores deleted/cleared items while preserving post-snapshot inbox parks & copied marks', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '已复制一', NOW - 10 * MIN, NOW - 2 * MIN),
+          makeDraft('d-2', '未复制二', NOW - 20 * MIN),
+          makeDraft('d-3', '已复制三', NOW - 30 * MIN, NOW - 3 * MIN)
+        ]),
+        uiLocale: { v: 1, locale: 'zh-CN' }
+      },
+      requests: { shown: { ok: true } }
+    })
+
+    let peerStorage!: OrcaWorkerApi['storage']
+    const peer = await mountWorker(
+      {
+        default: (orca) => {
+          peerStorage = orca.storage
+        }
+      },
+      { host, commands: [] }
+    )
+
+    const view = await mount(panel, { host, locale: 'zh-CN' })
+
+    // D-05: Delete d-2 (snapshot active), then worker parks w-1 (merged), then press Undo.
+    await view.press({ testId: 'delete-button-d-2' })
+    await view.settled()
+    assert.ok(view.find({ testId: 'undo-button' }))
+
+    const w1Key = `inbox.${NOW}-w-1`
+    await peerStorage.set(w1Key, {
+      v: 1,
+      op: 'park',
+      id: 'w-1',
+      text: '删除之后从状态栏停放的新草稿',
+      at: NOW
+    })
+    await view.settled()
+    assertClean(view, 'D-05 after inbox park')
+    assert.equal(view.persisted.storage[w1Key], undefined)
+    assert.ok(view.find({ testId: 'undo-button' }), 'inbox merge must NOT clear undo snapshot')
+
+    await view.press({ testId: 'undo-button' })
+    await view.settled()
+    assertClean(view, 'D-05 after undo')
+
+    const afterD05 = view.persisted.storage.drafts as {
+      items: { id: string }[]
+      deleted: { id: string }[]
+    }
+    assert.deepEqual(
+      afterD05.items.map((i) => i.id),
+      ['w-1', 'd-1', 'd-2', 'd-3'],
+      'deleted d-2 returns to original relative position AND w-1 stays!'
+    )
+    assert.deepEqual(afterD05.deleted, [])
+    // Undo MUST NOT regenerate any inbox.* keys!
+    assert.deepEqual(
+      Object.keys(view.persisted.storage).filter((k) => k.startsWith('inbox.')),
+      []
+    )
+
+    // D-06: Clear copied (d-1, d-3), then worker parks w-2 AND copies w-2 (both merged), then press Undo.
+    await view.press({ testId: 'clear-copied-button' })
+    await view.settled()
+    assert.ok(view.find({ testId: 'undo-button' }))
+
+    const w2Key = `inbox.${NOW + 100}-w-2`
+    const w2CopiedKey = `inbox.${NOW + 200}-w-2-copied`
+    await peerStorage.set(w2Key, {
+      v: 1,
+      op: 'park',
+      id: 'w-2',
+      text: '清除后状态栏停放并复制的草稿',
+      at: NOW + 100
+    })
+    await view.settled()
+    await peerStorage.set(w2CopiedKey, {
+      v: 1,
+      op: 'copied',
+      id: 'w-2',
+      text: '清除后状态栏停放并复制的草稿',
+      at: NOW + 200
+    })
+    await view.settled()
+    assertClean(view, 'D-06 after inbox park + copied')
+    assert.ok(view.find({ testId: 'undo-button' }))
+
+    await view.press({ testId: 'undo-button' })
+    await view.settled()
+    assertClean(view, 'D-06 after undo')
+
+    const afterD06 = view.persisted.storage.drafts as {
+      items: { id: string; copiedAt?: number }[]
+      deleted: { id: string }[]
+    }
+    assert.deepEqual(
+      afterD06.items.map((i) => i.id),
+      ['w-2', 'w-1', 'd-1', 'd-2', 'd-3']
+    )
+    assert.equal(afterD06.items[0].copiedAt, NOW + 200, 'w-2 keeps its copiedAt after undo')
+    assert.equal(afterD06.items[2].copiedAt, NOW - 2 * MIN, 'd-1 keeps original copiedAt')
+    assert.equal(afterD06.items[4].copiedAt, NOW - 3 * MIN, 'd-3 keeps original copiedAt')
+    assert.deepEqual(afterD06.deleted, [])
+
+    // External drafts write from another window drops undo snapshot (D-06).
+    await view.press({ testId: 'delete-button-d-2' })
+    await view.settled()
+    assert.ok(view.find({ testId: 'undo-button' }))
+    await peerStorage.set('drafts', makeDraftsStorage([makeDraft('d-remote', '另一窗口写入', NOW + 300)]))
+    await view.settled()
+    assert.equal(view.find({ testId: 'undo-button' }), null, 'external drafts write drops undo snapshot')
+
+    await view.unmount()
+    await peer.deactivate()
+  })
+
+  test('Safety with inbox (D-08 & D-09): loadError skips merge with ZERO writes; corrupt drafts backs up first, merges valid inbox, and leaves malformed inbox untouched', async () => {
+    // D-08: storage read error -> ZERO writes, inbox key NOT deleted.
+    const errHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        [`inbox.${NOW}-w-stay`]: { v: 1, op: 'park', id: 'w-stay', text: '保持不动', at: NOW }
+      },
+      requests: { shown: { ok: true } },
+      results: {
+        'storage.get': () => {
+          throw hostError('unavailable', 'Read error')
+        }
+      }
+    })
+    const errView = await mount(panel, { host: errHost, locale: 'zh-CN' })
+    assertClean(errView, 'D-08 loadError')
+    assert.ok(errView.find({ testId: 'load-error' }))
+    assert.deepEqual(errHost.callsOf('storage.set'), [], 'ZERO storage writes on loadError')
+    assert.deepEqual(errHost.callsOf('storage.delete'), [], 'ZERO storage deletes on loadError')
+    assert.ok(errHost.data().storage[`inbox.${NOW}-w-stay`], 'inbox key must stay untouched')
+    await errView.unmount()
+
+    // D-09: corrupt drafts ({ v: 9 }) + 1 valid inbox park + 1 malformed inbox entry.
+    const validKey = `inbox.${NOW}-w-valid`
+    const badKey = `inbox.${NOW + 1}-w-bad`
+    const corruptHost = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: { v: 9 } as unknown as JsonValue,
+        [validKey]: { v: 1, op: 'park', id: 'w-valid', text: '备份后合并进来的合法条目', at: NOW },
+        [badKey]: { v: 99, op: 'unknown' } as unknown as JsonValue
+      },
+      requests: { shown: { ok: true } }
+    })
+
+    const corruptView = await mount(panel, { host: corruptHost, locale: 'zh-CN' })
+    assertClean(corruptView, 'D-09 corrupt + inbox')
+
+    // Verify backup happened strictly BEFORE drafts reset and merge.
+    const nonLocaleSets = nonLocaleSetCalls(corruptHost)
+    assert.equal(nonLocaleSets.length, 3, 'backup -> reset -> merge')
+    assert.match(nonLocaleSets[0].key, /^drafts\.backup\.\d+/)
+    assert.deepEqual(nonLocaleSets[0].value, { v: 9 })
+    assert.equal(nonLocaleSets[1].key, 'drafts')
+    assert.deepEqual(nonLocaleSets[1].value, { v: 1, items: [], deleted: [] })
+    assert.equal(nonLocaleSets[2].key, 'drafts')
+
+    // Valid inbox key merged & deleted; malformed inbox key skipped & NOT deleted!
+    assert.equal(corruptView.persisted.storage[validKey], undefined, 'valid inbox key deleted')
+    assert.deepEqual(
+      corruptView.persisted.storage[badKey],
+      { v: 99, op: 'unknown' },
+      'malformed inbox key must NOT be deleted'
+    )
+    assert.equal(corruptView.find({ testId: 'parked-count' })?.text, '1')
+    assert.ok(corruptView.find({ text: '备份后合并进来的合法条目' }))
+    assert.equal(corruptView.find({ testId: 'load-error' }), null)
+
+    await corruptView.unmount()
   })
 })

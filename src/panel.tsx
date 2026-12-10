@@ -30,6 +30,8 @@ import {
   MAX_DRAFT_LENGTH,
   STORAGE_KEY_COMPOSE,
   STORAGE_KEY_DRAFTS,
+  STORAGE_KEY_UI_LOCALE,
+  applyInbox,
   canPark,
   clampText,
   clearCopiedDrafts,
@@ -44,16 +46,19 @@ import {
   getCardPreview,
   getCopyText,
   getFirstLinePreview,
+  isInboxKey,
   markCopied,
   nextUniqueBackupKey,
   parkDraft,
   parseCompose,
   parseDrafts,
+  parseInboxOp,
+  parseUiLocale,
   restoreDeleted,
   truncatePreview,
   undoDrafts
 } from './model'
-import type { ComposeData, DraftsData } from './model'
+import type { ComposeData, DraftsData, InboxEntry } from './model'
 
 export const AUTO_SAVE_DEBOUNCE_MS = 900
 
@@ -175,13 +180,68 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
   let editTimer: ReturnType<typeof setTimeout> | null = null
   let composerDirty = false
   let editDirty = false
+  let editSeq = 0
   let lastWrittenComposeJson: string | null = null
   let lastWrittenDraftsJson: string | null = null
   let fixedNow: number | null = null
+  let mergedSinceUndo: InboxEntry[] = []
+  let mergingInbox = false
+  let mergeInboxPending = false
+  const deletingInboxKeys = new Set<string>()
+  let draftsLockChain: Promise<void> = Promise.resolve()
+
+  const withDraftsLock = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const next = draftsLockChain.then(fn, fn)
+    draftsLockChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  const clearUndoSnapshot = (): void => {
+    mergedSinceUndo = []
+    set(undoSnapshotAtom, null)
+  }
+
+  const setUndoSnapshot = (snapshot: DraftsData): void => {
+    mergedSinceUndo = []
+    set(undoSnapshotAtom, snapshot)
+  }
 
   const clearUndoAndNotice = (): void => {
-    set(undoSnapshotAtom, null)
+    clearUndoSnapshot()
     set(noticeAtom, null)
+  }
+
+  const reportShown = (): void => {
+    if (disposed) return
+    void plugin.request('shown', { visible: Boolean(read(ctx.visible)) }).catch(() => {})
+  }
+
+  const syncUiLocale = async (): Promise<void> => {
+    if (disposed || read(loadStateAtom) !== 'ready') return
+    const currentLocale = typeof env.locale === 'string' ? env.locale : ''
+    if (currentLocale.trim().length === 0) return
+
+    let rawLocale: JsonValue | null
+    try {
+      rawLocale = await storage.get(STORAGE_KEY_UI_LOCALE)
+    } catch {
+      return
+    }
+    if (disposed || read(loadStateAtom) !== 'ready') return
+
+    const parsed = parseUiLocale(rawLocale)
+    if (parsed.status === 'ok' && parsed.data.locale === currentLocale) {
+      return
+    }
+
+    try {
+      await storage.set(STORAGE_KEY_UI_LOCALE, { v: 1, locale: currentLocale })
+    } catch {
+      // Silently ignore write error so panel renders normally without errors.
+    }
   }
 
   const getNow = (): number => {
@@ -357,7 +417,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
     set(editSaveStateAtom, 'idle')
     set(copyFailedIdAtom, null)
     set(noticeAtom, null)
-    set(undoSnapshotAtom, null)
+    clearUndoSnapshot()
     set(recentlyDeletedOpenAtom, false)
     composerDirty = false
     editDirty = false
@@ -379,31 +439,138 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (seed.notice) {
         set(noticeAtom, seed.notice)
         if (seed.hasUndo) {
-          set(undoSnapshotAtom, finalDrafts)
+          setUndoSnapshot(finalDrafts)
         }
       }
     }
 
     set(loadStateAtom, 'ready')
+    await syncUiLocale()
+    if (disposed || gen !== loadGeneration) return
+    await scheduleMergeInbox()
+  }
+
+  const runSingleInboxMergePass = async (): Promise<void> => {
+    if (disposed || read(loadStateAtom) !== 'ready') return
+
+    await withDraftsLock(async () => {
+      if (disposed || read(loadStateAtom) !== 'ready') return
+
+      let keys: string[]
+      try {
+        keys = await storage.keys()
+      } catch {
+        return
+      }
+      if (disposed || read(loadStateAtom) !== 'ready') return
+
+      const inboxKeys = keys.filter(isInboxKey)
+      if (inboxKeys.length === 0) return
+
+      const validEntries: InboxEntry[] = []
+      for (const key of inboxKeys) {
+        let raw: JsonValue | null
+        try {
+          raw = await storage.get(key)
+        } catch {
+          // Skip unreadable inbox key without deleting or surfacing an error.
+          continue
+        }
+        if (disposed || read(loadStateAtom) !== 'ready') return
+        const op = parseInboxOp(raw)
+        if (op === null) {
+          // Skip malformed inbox key without deleting or surfacing an error.
+          continue
+        }
+        validEntries.push({ key, op })
+      }
+
+      if (validEntries.length === 0) return
+
+      const currentDrafts = read(draftsAtom)
+      const wasEditDirty = editDirty
+      const editSeqAtStart = editSeq
+      const merged = applyInbox(currentDrafts, validEntries)
+
+      const currentSerialized = stableJson(toJsonValue(currentDrafts))
+      const mergedSerialized = stableJson(toJsonValue(merged))
+      const draftsChanged = mergedSerialized !== currentSerialized
+      const needsWrite = draftsChanged || wasEditDirty
+
+      if (needsWrite) {
+        const saved = await writeDrafts(merged)
+        if (disposed) return
+        if (!saved) {
+          // Write failed: keep inbox keys intact so the next merge retries.
+          return
+        }
+
+        if (editSeq === editSeqAtStart) {
+          set(draftsAtom, merged)
+          if (wasEditDirty) {
+            clearEditTimer()
+            editDirty = false
+            if (read(editingIdAtom) !== null) {
+              set(editSaveStateAtom, 'saved')
+            }
+          }
+        } else {
+          const latestEdited = applyInbox(read(draftsAtom), validEntries)
+          set(draftsAtom, latestEdited)
+        }
+      }
+
+      if (read(undoSnapshotAtom) !== null) {
+        mergedSinceUndo.push(...validEntries)
+      }
+
+      for (const entry of validEntries) {
+        deletingInboxKeys.add(entry.key)
+        try {
+          await storage.delete(entry.key)
+        } catch {
+          // Ignore delete errors (e.g., already deleted by another window).
+        } finally {
+          deletingInboxKeys.delete(entry.key)
+        }
+        if (disposed) return
+      }
+    })
+  }
+
+  const scheduleMergeInbox = async (): Promise<void> => {
+    if (disposed || read(loadStateAtom) !== 'ready') return
+    if (mergingInbox) {
+      mergeInboxPending = true
+      return
+    }
+    mergingInbox = true
+    try {
+      do {
+        mergeInboxPending = false
+        await runSingleInboxMergePass()
+      } while (mergeInboxPending && !disposed && read(loadStateAtom) === 'ready')
+    } finally {
+      mergingInbox = false
+    }
   }
 
   const refreshKeyFromExternalChange = async (key: string): Promise<void> => {
     if (disposed || read(loadStateAtom) !== 'ready') return
     if (key !== STORAGE_KEY_COMPOSE && key !== STORAGE_KEY_DRAFTS) return
 
-    let keys: string[]
-    let rawValue: JsonValue | null
-    try {
-      ;[keys, rawValue] = await Promise.all([storage.keys(), storage.get(key)])
-    } catch {
-      return
-    }
-    if (disposed || read(loadStateAtom) !== 'ready') return
-
-    const existingKeys = new Set(keys)
-    const serialized = stableJson(rawValue)
-
     if (key === STORAGE_KEY_COMPOSE) {
+      let keys: string[]
+      let rawValue: JsonValue | null
+      try {
+        ;[keys, rawValue] = await Promise.all([storage.keys(), storage.get(key)])
+      } catch {
+        return
+      }
+      if (disposed || read(loadStateAtom) !== 'ready') return
+
+      const existingKeys = new Set(keys)
+      const serialized = stableJson(rawValue)
       if (lastWrittenComposeJson !== null && serialized === lastWrittenComposeJson) {
         return
       }
@@ -433,51 +600,66 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
     }
 
     if (key === STORAGE_KEY_DRAFTS) {
-      if (lastWrittenDraftsJson !== null && serialized === lastWrittenDraftsJson) {
-        return
-      }
-      const input = rawValue === null && !existingKeys.has(STORAGE_KEY_DRAFTS) ? undefined : rawValue
-      const parsed = parseDrafts(input)
-      if (parsed.status === 'corrupt') {
-        const ok = await backupAndReset(
-          STORAGE_KEY_DRAFTS,
-          parsed.raw,
-          parsed.fallback,
-          existingKeys,
-          getNow()
-        )
-        if (!ok || disposed) return
+      await withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
+
+        let keys: string[]
+        let rawValue: JsonValue | null
+        try {
+          ;[keys, rawValue] = await Promise.all([storage.keys(), storage.get(key)])
+        } catch {
+          return
+        }
+        if (disposed || read(loadStateAtom) !== 'ready') return
+
+        const existingKeys = new Set(keys)
+        const serialized = stableJson(rawValue)
+        if (lastWrittenDraftsJson !== null && serialized === lastWrittenDraftsJson) {
+          return
+        }
+        const input = rawValue === null && !existingKeys.has(STORAGE_KEY_DRAFTS) ? undefined : rawValue
+        const parsed = parseDrafts(input)
+        if (parsed.status === 'corrupt') {
+          const ok = await backupAndReset(
+            STORAGE_KEY_DRAFTS,
+            parsed.raw,
+            parsed.fallback,
+            existingKeys,
+            getNow()
+          )
+          if (!ok || disposed) return
+          clearEditTimer()
+          editDirty = false
+          set(draftsAtom, parsed.fallback)
+          set(editingIdAtom, null)
+          set(copyFailedIdAtom, null)
+          clearUndoSnapshot()
+          if (read(noticeAtom)?.canUndo) {
+            set(noticeAtom, null)
+          }
+          return
+        }
         clearEditTimer()
         editDirty = false
-        set(draftsAtom, parsed.fallback)
-        set(editingIdAtom, null)
-        set(copyFailedIdAtom, null)
-        set(undoSnapshotAtom, null)
+        const nextDrafts = parsed.data
+        set(draftsAtom, nextDrafts)
+        clearUndoSnapshot()
         if (read(noticeAtom)?.canUndo) {
           set(noticeAtom, null)
         }
-        return
-      }
-      clearEditTimer()
-      editDirty = false
-      const nextDrafts = parsed.data
-      set(draftsAtom, nextDrafts)
-      set(undoSnapshotAtom, null)
-      if (read(noticeAtom)?.canUndo) {
-        set(noticeAtom, null)
-      }
-      const currentEditing = read(editingIdAtom)
-      if (currentEditing !== null && !nextDrafts.items.some((item) => item.id === currentEditing)) {
-        set(editingIdAtom, null)
-        set(editSaveStateAtom, 'idle')
-      }
-      const currentCopyFailed = read(copyFailedIdAtom)
-      if (
-        currentCopyFailed !== null &&
-        !nextDrafts.items.some((item) => item.id === currentCopyFailed)
-      ) {
-        set(copyFailedIdAtom, null)
-      }
+        const currentEditing = read(editingIdAtom)
+        if (currentEditing !== null && !nextDrafts.items.some((item) => item.id === currentEditing)) {
+          set(editingIdAtom, null)
+          set(editSaveStateAtom, 'idle')
+        }
+        const currentCopyFailed = read(copyFailedIdAtom)
+        if (
+          currentCopyFailed !== null &&
+          !nextDrafts.items.some((item) => item.id === currentCopyFailed)
+        ) {
+          set(copyFailedIdAtom, null)
+        }
+      })
     }
   }
 
@@ -504,16 +686,23 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
 
   const persistActiveEdit = async (): Promise<void> => {
     if (disposed || read(loadStateAtom) !== 'ready') return
-    const currentDrafts = read(draftsAtom)
-    set(editSaveStateAtom, 'saving')
-    const ok = await writeDrafts(currentDrafts)
-    if (disposed) return
-    if (!ok) {
-      set(editSaveStateAtom, 'error')
-      return
-    }
-    editDirty = false
-    set(editSaveStateAtom, 'saved')
+    await withDraftsLock(async () => {
+      if (disposed || read(loadStateAtom) !== 'ready') return
+      if (!editDirty && read(editSaveStateAtom) !== 'error') return
+      const seqAtStart = editSeq
+      const currentDrafts = read(draftsAtom)
+      set(editSaveStateAtom, 'saving')
+      const ok = await writeDrafts(currentDrafts)
+      if (disposed) return
+      if (!ok) {
+        set(editSaveStateAtom, 'error')
+        return
+      }
+      if (editSeq === seqAtStart) {
+        editDirty = false
+        set(editSaveStateAtom, 'saved')
+      }
+    })
   }
 
   /**
@@ -597,7 +786,8 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
 
       clearComposerTimer()
       clearUndoAndNotice()
-      void (async () => {
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
         const baseDrafts = await flushAndCloseEdit()
         if (disposed) return
         const now = getNow()
@@ -607,7 +797,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const draftsOk = await writeDrafts(result.drafts)
         if (disposed) return
         if (!draftsOk) {
-          set(undoSnapshotAtom, null)
+          clearUndoSnapshot()
           set(noticeAtom, { kind: 'actionError', action: 'park', tone: 'danger', canUndo: false })
           if (composerDirty && composerTimer === null) {
             composerTimer = setTimeout(() => {
@@ -624,7 +814,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         composerDirty = false
         set(copyFailedIdAtom, null)
         set(noticeAtom, null)
-        set(undoSnapshotAtom, null)
+        clearUndoSnapshot()
 
         const composeOk = await writeCompose(createEmptyCompose(now))
         if (disposed) return
@@ -632,7 +822,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
           set(composerSaveStateAtom, 'error')
           set(noticeAtom, { kind: 'parkClearFailed', tone: 'danger', canUndo: false })
         }
-      })()
+      })
     },
 
     startEdit(id: string) {
@@ -640,7 +830,8 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (read(editingIdAtom) === id) return
 
       clearUndoAndNotice()
-      void (async () => {
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
         const latestDrafts = await flushAndCloseEdit()
         if (disposed) return
         if (!latestDrafts.items.some((item) => item.id === id)) return
@@ -648,7 +839,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         set(editingIdAtom, id)
         set(editSaveStateAtom, 'idle')
         editDirty = false
-      })()
+      })
     },
 
     onEditChange(id: string, value: string) {
@@ -661,6 +852,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       const nextDrafts = editDraft(read(draftsAtom), id, clamped, now)
       set(draftsAtom, nextDrafts)
       editDirty = true
+      editSeq += 1
       set(editSaveStateAtom, 'saving')
       clearEditTimer()
       editTimer = setTimeout(() => {
@@ -674,7 +866,10 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (read(editingIdAtom) !== null) {
         clearUndoAndNotice()
       }
-      void flushAndCloseEdit(false, true)
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
+        await flushAndCloseEdit(false, true)
+      })
     },
 
     retryEditSave() {
@@ -687,10 +882,13 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
       if (disposed || read(loadStateAtom) !== 'ready') return
       clearUndoAndNotice()
       void (async () => {
-        const latestDrafts = await flushAndCloseEdit()
-        if (disposed) return
-        const target = latestDrafts.items.find((item) => item.id === id)
-        if (!target) return
+        const target = await withDraftsLock(async () => {
+          if (disposed || read(loadStateAtom) !== 'ready') return null
+          const latestDrafts = await flushAndCloseEdit()
+          if (disposed) return null
+          return latestDrafts.items.find((item) => item.id === id) ?? null
+        })
+        if (disposed || !target) return
 
         let ok = false
         try {
@@ -707,28 +905,31 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
           return
         }
 
-        const now = getNow()
-        const current = read(draftsAtom)
-        const nextDrafts = markCopied(current, target.id, now)
-        const saved = await writeDrafts(nextDrafts)
-        if (disposed) return
-        if (!saved) {
-          set(undoSnapshotAtom, null)
+        await withDraftsLock(async () => {
+          if (disposed || read(loadStateAtom) !== 'ready') return
+          const now = getNow()
+          const current = read(draftsAtom)
+          const nextDrafts = markCopied(current, target.id, now)
+          const saved = await writeDrafts(nextDrafts)
+          if (disposed) return
+          if (!saved) {
+            clearUndoSnapshot()
+            set(noticeAtom, {
+              kind: 'actionError',
+              action: 'copyMark',
+              tone: 'danger',
+              canUndo: false
+            })
+            return
+          }
+          set(draftsAtom, nextDrafts)
+          set(copyFailedIdAtom, null)
+          clearUndoSnapshot()
           set(noticeAtom, {
-            kind: 'actionError',
-            action: 'copyMark',
-            tone: 'danger',
+            kind: 'copied',
+            preview: truncatePreview(target.text, COPY_PREVIEW_CHARS),
             canUndo: false
           })
-          return
-        }
-        set(draftsAtom, nextDrafts)
-        set(copyFailedIdAtom, null)
-        set(undoSnapshotAtom, null)
-        set(noticeAtom, {
-          kind: 'copied',
-          preview: truncatePreview(target.text, COPY_PREVIEW_CHARS),
-          canUndo: false
         })
       })()
     },
@@ -736,7 +937,8 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
     confirmManualCopy(id: string) {
       if (disposed || read(loadStateAtom) !== 'ready') return
       clearUndoAndNotice()
-      void (async () => {
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
         const current = read(draftsAtom)
         const target = current.items.find((item) => item.id === id)
         if (!target) {
@@ -748,7 +950,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(nextDrafts)
         if (disposed) return
         if (!saved) {
-          set(undoSnapshotAtom, null)
+          clearUndoSnapshot()
           set(noticeAtom, {
             kind: 'actionError',
             action: 'copyMark',
@@ -759,13 +961,13 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         }
         set(draftsAtom, nextDrafts)
         set(copyFailedIdAtom, null)
-        set(undoSnapshotAtom, null)
+        clearUndoSnapshot()
         set(noticeAtom, {
           kind: 'copied',
           preview: truncatePreview(target.text, COPY_PREVIEW_CHARS),
           canUndo: false
         })
-      })()
+      })
     },
 
     cancelManualCopy() {
@@ -775,7 +977,8 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
 
     deleteItem(id: string) {
       if (disposed || read(loadStateAtom) !== 'ready') return
-      void (async () => {
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
         const currentEditing = read(editingIdAtom)
         let baseDrafts: DraftsData
         if (currentEditing === id) {
@@ -794,7 +997,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(result.drafts)
         if (disposed) return
         if (!saved) {
-          set(undoSnapshotAtom, null)
+          clearUndoSnapshot()
           set(noticeAtom, { kind: 'actionError', action: 'delete', tone: 'danger', canUndo: false })
           return
         }
@@ -808,18 +1011,19 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         if (read(copyFailedIdAtom) === id) {
           set(copyFailedIdAtom, null)
         }
-        set(undoSnapshotAtom, result.snapshot)
+        setUndoSnapshot(result.snapshot)
         set(noticeAtom, {
           kind: 'deleted',
           preview: truncatePreview(result.removed.text, COPY_PREVIEW_CHARS),
           canUndo: true
         })
-      })()
+      })
     },
 
     clearCopied() {
       if (disposed || read(loadStateAtom) !== 'ready') return
-      void (async () => {
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
         const baseDrafts = await flushAndCloseEdit()
         if (disposed) return
 
@@ -830,7 +1034,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(result.drafts)
         if (disposed) return
         if (!saved) {
-          set(undoSnapshotAtom, null)
+          clearUndoSnapshot()
           set(noticeAtom, {
             kind: 'actionError',
             action: 'clearCopied',
@@ -848,26 +1052,31 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         ) {
           set(copyFailedIdAtom, null)
         }
-        set(undoSnapshotAtom, result.snapshot)
+        setUndoSnapshot(result.snapshot)
         set(noticeAtom, {
           kind: 'cleared',
           count: result.clearedCount,
           canUndo: true
         })
-      })()
+      })
     },
 
     undo() {
       if (disposed || read(loadStateAtom) !== 'ready') return
-      const snapshot = read(undoSnapshotAtom)
-      if (snapshot === null) return
+      if (read(undoSnapshotAtom) === null) return
 
-      void (async () => {
-        const restored = undoDrafts(snapshot)
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
+        const snapshot = read(undoSnapshotAtom)
+        if (snapshot === null) return
+
+        const baseRestored = undoDrafts(snapshot)
+        const restored =
+          mergedSinceUndo.length > 0 ? applyInbox(baseRestored, mergedSinceUndo) : baseRestored
         const saved = await writeDrafts(restored)
         if (disposed) return
         if (!saved) {
-          set(undoSnapshotAtom, null)
+          clearUndoSnapshot()
           set(noticeAtom, { kind: 'actionError', action: 'undo', tone: 'danger', canUndo: false })
           return
         }
@@ -877,15 +1086,16 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         set(editSaveStateAtom, 'idle')
         set(copyFailedIdAtom, null)
         set(draftsAtom, restored)
-        set(undoSnapshotAtom, null)
+        clearUndoSnapshot()
         set(noticeAtom, null)
-      })()
+      })
     },
 
     restore(id: string) {
       if (disposed || read(loadStateAtom) !== 'ready') return
       clearUndoAndNotice()
-      void (async () => {
+      void withDraftsLock(async () => {
+        if (disposed || read(loadStateAtom) !== 'ready') return
         const baseDrafts = await flushAndCloseEdit()
         if (disposed) return
 
@@ -896,7 +1106,7 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         const saved = await writeDrafts(result.drafts)
         if (disposed) return
         if (!saved) {
-          set(undoSnapshotAtom, null)
+          clearUndoSnapshot()
           set(noticeAtom, {
             kind: 'actionError',
             action: 'restore',
@@ -907,9 +1117,9 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
         }
 
         set(draftsAtom, result.drafts)
-        set(undoSnapshotAtom, null)
+        clearUndoSnapshot()
         set(noticeAtom, null)
-      })()
+      })
     },
 
     setRecentlyDeletedOpen(open: boolean) {
@@ -919,9 +1129,22 @@ function createController(ctx: PanelContext): { controller: PanelController; dis
   }
 
   const changeSub = storage.onDidChange((change) => {
+    if (isInboxKey(change.key)) {
+      if (!deletingInboxKeys.has(change.key)) {
+        void scheduleMergeInbox()
+      }
+      return
+    }
     void refreshKeyFromExternalChange(change.key)
   })
   ctx.subscriptions.push(changeSub)
+
+  const pingSub = plugin.on('ping', () => {
+    reportShown()
+  })
+  ctx.subscriptions.push(pingSub)
+
+  reportShown()
 
   const seed = read(checkPreviewAtom)
   void loadAll(seed)

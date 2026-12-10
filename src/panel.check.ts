@@ -289,5 +289,24 @@ export default defineCheck({
       }
     },
     persisted: seed({})
+  },
+
+  p2_worker_parked_refresh: {
+    capabilities: ['storage:own'],
+    storage: {
+      drafts: {
+        v: 1,
+        items: [SAMPLE_DRAFT_1],
+        deleted: []
+      },
+      [`inbox.${NOW}-w-park-1`]: {
+        v: 1,
+        op: 'park',
+        id: 'w-park-1',
+        text: '从状态栏停放的剪贴板草稿，打开面板后已自动合并到列表顶部。',
+        at: NOW
+      }
+    },
+    persisted: seed({})
   }
 })
