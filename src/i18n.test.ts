@@ -254,6 +254,7 @@ describe('On Deck i18n (zh-CN & en)', () => {
       duplicate: '已停放过',
       noText: '没有文字',
       tooLong: '太长了',
+      imageTooBig: '图片太大',
       failed: '停放失败'
     })
     assert.deepEqual(sb.copyResultLabels, {
@@ -388,6 +389,7 @@ describe('On Deck i18n (zh-CN & en)', () => {
       duplicate: 'Already parked',
       noText: 'No text',
       tooLong: 'Too long',
+      imageTooBig: 'Image too big',
       failed: 'Park failed'
     })
     assert.deepEqual(sb.copyResultLabels, {
@@ -424,5 +426,175 @@ describe('On Deck i18n (zh-CN & en)', () => {
     const emptyTip = sb.countTooltipEmpty(true)
     assert.ok(emptyTip.includes('On Deck · No parked drafts yet'))
     assert.ok(emptyTip.includes('Click the ✎ tab in the right sidebar to open On Deck'))
+  })
+
+  test('v0.3 zh-CN panel & status bar V5 copy matches 22 V5 §2-§7 verbatim', () => {
+    const m = getMessages('zh-CN')
+    const sb = m.statusBar
+
+    // Panel V5 strings
+    assert.equal(m.composerPlaceholderV5, '想到别的事？写在这里，或 ⌘V 粘贴截图')
+    assert.equal(m.editPlaceholderV5, '写点什么，或 ⌘V 粘贴图片')
+    assert.equal(m.doneButton, '完成')
+    assert.equal(m.clickToEdit, '点击编辑')
+    assert.equal(m.recentlyDeletedFooterV5, '只留最近的，最多 20 条。')
+
+    // Sequential copy button labels
+    assert.equal(m.copyTextStep(1, 3), '复制文字（1/3）')
+    assert.equal(m.copyImageOnly, '复制图片')
+    assert.equal(m.copyImageStep(1, 2, 3), '复制图片 1（2/3）')
+    assert.equal(m.copyImageStep(2, 3, 3), '复制图片 2（3/3）')
+    assert.equal(m.saveImageStep(1, 2, 3), '另存为图片 1（2/3）')
+
+    // Image UI
+    assert.equal(m.imageCounter(1, 3), '图片 1 / 3')
+    assert.equal(m.saveAsButton, '另存为…')
+    assert.equal(m.prevImage, '上一张')
+    assert.equal(m.nextImage, '下一张')
+    assert.equal(m.closeButton, '关闭')
+    assert.equal(m.missingImage, '图片不见了')
+    assert.equal(m.removeImageLabel, '移除图片')
+    assert.equal(m.imageBadge(2), '［图片 2 张］')
+    assert.equal(m.imageOnlyPreview, '［图片］')
+    assert.equal(m.copyLatestImagesSuffix(2), '· 图片 2 张')
+
+    // All 16 panel V5 notices
+    assert.equal(m.copiedTextOnlyNotice, '已复制，到输入框按 ⌘V 粘贴。')
+    assert.equal(m.copiedTextNextImageNotice, '已复制文字。到输入框 ⌘V 后，回来点「复制图片 1」。')
+    assert.equal(
+      m.copiedImageNextImageNotice(1, 2),
+      '已复制图片 1，到输入框按 ⌘V 粘贴。之后回来点「复制图片 2」。'
+    )
+    assert.equal(m.copiedImageDoneNotice(2), '已复制图片 2，到输入框按 ⌘V 粘贴。')
+    assert.equal(
+      m.copyImageFailedNotice,
+      '没能把图片放进剪贴板。点「另存为…」存成文件，再拖进输入框。'
+    )
+    assert.equal(m.imageTooBigNotice('12.1 MB'), '这张图片 12.1 MB，每张最多 10 MB，没有加进来。')
+    assert.equal(m.tooManyImagesNotice(2), '一条草稿最多 4 张图片，多出的 2 张没加进来。')
+    assert.equal(m.imagesFullNotice, 'On Deck 的图片已经占满 300 MB，删掉几条带图片的草稿再加。')
+    assert.equal(m.imageReadFailedNotice, '没能读到这张图片，没有加进来。可以再粘贴一次。')
+    assert.equal(m.imageSaveFailedNotice, '图片没存上。文字还在；图片可以再粘贴一次。')
+    assert.equal(m.duplicateImageNotice, '这张图片已经在这条草稿里了，没有重复添加。')
+    assert.equal(
+      m.savedImageNextNotice(1, 2),
+      '图片 1 已存成文件，把它拖进输入框。之后回来点「另存为图片 2」。'
+    )
+    assert.equal(m.savedImageNextNotice(2), '图片 2 已存成文件，把它拖进输入框。')
+    assert.equal(m.imageRemovedNotice, '已移除 1 张图片')
+    assert.equal(
+      m.budgetFullParkNotice,
+      'On Deck 存不下更多草稿了。删掉几条长草稿再停放；你写的字还在输入框里。'
+    )
+    assert.equal(
+      m.budgetFullRestoreNotice,
+      'On Deck 存不下更多草稿了。删掉几条长草稿再恢复；这条还在「最近删除」里。'
+    )
+    assert.equal(
+      m.budgetFullEditNotice,
+      'On Deck 存不下更多草稿了，这次修改没保存。删掉几条长草稿，再点「重试保存」；先别关 Orca。'
+    )
+
+    // Status bar V5 additions
+    assert.equal(sb.parkResultLabels.imageTooBig, '图片太大')
+    assert.ok(sb.parkResultLabels.imageTooBig.length <= sb.parkLabel.length)
+    assert.equal(
+      sb.parkLast.parkedImage(1280, 720, '0.8 MB'),
+      '已停放一张图片（1280×720 · 0.8 MB）。点回输入框继续打字'
+    )
+    assert.equal(
+      sb.parkLast.imageTooBig('12.1 MB'),
+      '剪贴板里的图片 12.1 MB，每张最多 10 MB；没有停放'
+    )
+    assert.equal(sb.parkLast.imagesFull, 'On Deck 的图片已经占满 300 MB；没有停放')
+    assert.equal(sb.parkLast.budgetFull, 'On Deck 存不下更多草稿了；删掉几条长草稿再停放')
+    assert.equal(sb.copyLast.copiedImage, '已复制一张图片。先点回输入框，再按 ⌘V')
+    assert.equal(
+      sb.copyLast.copiedTextWithImages('检查 skills…', 2),
+      '已复制「检查 skills…」。这条还有 2 张图片，到面板里复制'
+    )
+    assert.equal(
+      sb.copyLast.copyImageFailed,
+      '没能把图片放进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，另存为文件'
+    )
+    assert.ok(
+      sb.copyTooltip({ preview: '测试草稿', copiedAgo: '3 分钟前', imageCount: 2 }).includes(
+        '「测试草稿」 · 已复制过 3 分钟前 · 图片 2 张'
+      )
+    )
+  })
+
+  test('v0.3 en panel & status bar V5 copy is complete and satisfies U2-12 length invariant', () => {
+    const m = getMessages('en-US')
+    const sb = m.statusBar
+
+    assert.equal(
+      m.composerPlaceholderV5,
+      'Something else on your mind? Write here, or press ⌘V to paste a screenshot'
+    )
+    assert.equal(m.editPlaceholderV5, 'Write something, or press ⌘V to paste an image')
+    assert.equal(m.doneButton, 'Done')
+    assert.equal(m.clickToEdit, 'Click to edit')
+    assert.equal(m.recentlyDeletedFooterV5, 'Keeps the most recent, up to 20.')
+
+    assert.equal(m.copyTextStep(1, 3), 'Copy text (1/3)')
+    assert.equal(m.copyImageOnly, 'Copy image')
+    assert.equal(m.copyImageStep(1, 2, 3), 'Copy image 1 (2/3)')
+    assert.equal(m.saveImageStep(1, 2, 3), 'Save image 1 as… (2/3)')
+
+    assert.equal(m.imageCounter(1, 2), 'Image 1 / 2')
+    assert.equal(m.saveAsButton, 'Save as…')
+    assert.equal(m.prevImage, 'Previous')
+    assert.equal(m.nextImage, 'Next')
+    assert.equal(m.closeButton, 'Close')
+    assert.equal(m.missingImage, 'Image missing')
+    assert.equal(m.removeImageLabel, 'Remove image')
+    assert.equal(m.imageBadge(1), '[1 image]')
+    assert.equal(m.imageBadge(2), '[2 images]')
+    assert.equal(m.imageOnlyPreview, '[Image]')
+    assert.equal(m.copyLatestImagesSuffix(1), '· 1 image')
+    assert.equal(m.copyLatestImagesSuffix(3), '· 3 images')
+
+    assert.ok(m.copiedTextOnlyNotice.includes('⌘V'))
+    assert.ok(m.copiedTextNextImageNotice.includes('Copy image 1'))
+    assert.ok(m.copiedImageNextImageNotice(1, 2).includes('Copy image 2'))
+    assert.ok(m.copiedImageDoneNotice(2).includes('image 2'))
+    assert.ok(m.copyImageFailedNotice.includes('Save as…'))
+    assert.ok(m.imageTooBigNotice('12.1 MB').includes('12.1 MB'))
+    assert.ok(m.tooManyImagesNotice(1).includes('1 extra image was'))
+    assert.ok(m.tooManyImagesNotice(2).includes('2 extra images were'))
+    assert.ok(m.imagesFullNotice.includes('On Deck'))
+    assert.ok(m.imagesFullNotice.includes('300 MB'))
+    assert.ok(m.imageReadFailedNotice.length > 0)
+    assert.ok(m.imageSaveFailedNotice.length > 0)
+    assert.equal(
+      m.duplicateImageNotice,
+      "This image is already in this draft, so it wasn't added again."
+    )
+    assert.ok(m.savedImageNextNotice(1, 2).includes('Save image 2 as…'))
+    assert.equal(m.savedImageNextNotice(2).includes('come back'), false)
+    assert.equal(m.imageRemovedNotice, 'Removed 1 image.')
+    assert.equal(
+      m.budgetFullParkNotice,
+      'On Deck is full. Delete a few long drafts, then park again. Your text is still in the box.'
+    )
+    assert.ok(m.budgetFullRestoreNotice.includes('Recently deleted'))
+    assert.ok(m.budgetFullEditNotice.includes('Retry save'))
+
+    assert.equal(sb.parkResultLabels.imageTooBig, 'Image too big')
+    assert.ok(sb.parkResultLabels.imageTooBig.length <= sb.parkLabel.length)
+    assert.ok(sb.parkLast.parkedImage(1280, 720, '0.8 MB').includes('1280×720 · 0.8 MB'))
+    assert.ok(sb.parkLast.imageTooBig('12.1 MB').includes('12.1 MB'))
+    assert.ok(sb.parkLast.imagesFull.includes('300 MB'))
+    assert.ok(sb.parkLast.budgetFull.includes('On Deck'))
+    assert.ok(sb.copyLast.copiedImage.includes('⌘V'))
+    assert.ok(sb.copyLast.copiedTextWithImages('hello', 1).includes('1 image'))
+    assert.ok(sb.copyLast.copiedTextWithImages('hello', 2).includes('2 images'))
+    assert.ok(sb.copyLast.copyImageFailed.includes('On Deck'))
+    assert.ok(
+      sb.copyTooltip({ preview: 'hello', copiedAgo: '3m ago', imageCount: 2 }).includes(
+        '"hello" · Copied 3m ago · 2 images'
+      )
+    )
   })
 })

@@ -1,10 +1,22 @@
 import { assert, describe, test } from 'orca/testing'
+import { getMessages } from './i18n'
 import {
+  ALLOWED_IMAGE_MIMES,
   COPY_PREVIEW_CHARS,
+  DRAFTS_BUDGET_BYTES,
+  IMAGE_CHUNK_BYTES,
+  IMAGE_GC_DEBOUNCE_MS,
+  IMAGE_GC_GRACE_MS,
+  IMAGE_ID_REGEX,
+  IMAGE_UPLOAD_TIMEOUT_MS,
   INBOX_KEY_PREFIX,
   MAX_CLIPBOARD_BYTES,
   MAX_DELETED_ITEMS,
   MAX_DRAFT_LENGTH,
+  MAX_IMAGES_PER_DRAFT,
+  MAX_IMAGES_TOTAL_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_THUMB_BYTES,
   OPEN_MISS_MS,
   PANEL_SHOWN_WAIT_MS,
   PREVIEW_MAX_CHARS,
@@ -12,15 +24,20 @@ import {
   RESULT_MS_OK,
   RESULT_MS_WARN,
   SCHEMA_VERSION,
+  SHA256_REGEX,
   STORAGE_KEY_COMPOSE,
   STORAGE_KEY_DRAFTS,
   STORAGE_KEY_UI_LOCALE,
   TOOLTIP_PREVIEW_CHARS,
   applyInbox,
   canPark,
+  checkImageAddLimits,
+  clampCopyStepIndex,
   clampText,
   clearCopiedDrafts,
   cloneDrafts,
+  collectOrphanedImageIds,
+  collectReferencedImageIds,
   countChars,
   countCopied,
   countParked,
@@ -28,18 +45,29 @@ import {
   createEmptyCompose,
   createEmptyDrafts,
   decidePark,
+  decideParkImages,
   deleteDraft,
   editDraft,
+  editDraftImages,
   finishEditDraft,
+  fitDraftsBudget,
+  formatImageSize,
   formatNumber,
   getCardPreview,
+  getCopySequence,
   getCopyText,
+  getDraftPreviewLabel,
   getFirstLinePreview,
   getLatestDraft,
+  hasDuplicateImageHash,
   isInboxKey,
+  isValidDraftImage,
+  isValidImageId,
   makeBackupKey,
   makeInboxKey,
   markCopied,
+  measureDraftsBytes,
+  nextCopyStepIndex,
   nextUniqueBackupKey,
   normalizeParkText,
   parkDraft,
@@ -51,9 +79,12 @@ import {
   restoreDeleted,
   truncatePreview,
   undoDrafts,
+  type DraftImage,
   type DraftItem,
   type DraftsData,
-  type InboxEntry
+  type ImageMime,
+  type InboxEntry,
+  type InboxOp
 } from './model'
 
 function hasLoneSurrogate(value: string): boolean {
@@ -1081,5 +1112,698 @@ describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
     assert.equal(hasLoneSurrogate(p14), false)
     assert.equal(hasLoneSurrogate(p24), false)
     assert.equal(p14, '第一行 第二行😀👩‍💻e\u0301很长很长…')
+  })
+})
+
+function makeImage(
+  seed: string,
+  overrides: Partial<DraftImage> = {}
+): DraftImage {
+  const hexChar = seed.slice(-1).toLowerCase()
+  const hex = /^[0-9a-f]$/.test(hexChar) ? hexChar : 'a'
+  return {
+    id: overrides.id ?? hex.repeat(32),
+    mime: overrides.mime ?? 'image/png',
+    bytes: overrides.bytes ?? 102400,
+    w: overrides.w ?? 1280,
+    h: overrides.h ?? 720,
+    sha256: overrides.sha256 ?? hex.repeat(64)
+  }
+}
+
+describe('On Deck v0.3 data model (U3-01 ~ U3-12)', () => {
+  test('v0.3 constants match technical spec §22-§26', () => {
+    assert.equal(MAX_IMAGES_PER_DRAFT, 4)
+    assert.equal(MAX_IMAGE_BYTES, 10 * 1024 * 1024)
+    assert.equal(MAX_IMAGES_TOTAL_BYTES, 300 * 1024 * 1024)
+    assert.equal(MAX_THUMB_BYTES, 64 * 1024)
+    assert.equal(IMAGE_CHUNK_BYTES, 1024 * 1024)
+    assert.equal(IMAGE_UPLOAD_TIMEOUT_MS, 60_000)
+    assert.equal(IMAGE_GC_DEBOUNCE_MS, 5_000)
+    assert.equal(IMAGE_GC_GRACE_MS, 10 * 60 * 1000)
+    assert.equal(DRAFTS_BUDGET_BYTES, 240_000)
+    assert.deepEqual(ALLOWED_IMAGE_MIMES, [
+      'image/png',
+      'image/jpeg',
+      'image/gif',
+      'image/webp'
+    ])
+    assert.equal(IMAGE_ID_REGEX.test('0123456789abcdef0123456789abcdef'), true)
+    assert.equal(SHA256_REGEX.test('0123456789abcdef'.repeat(4)), true)
+  })
+
+  test('U3-01: strict validation of image ids, DraftImage, parseDrafts, parseCompose, and parseInboxOp', () => {
+    const validId = '0123456789abcdef0123456789abcdef'
+    assert.equal(isValidImageId(validId), true)
+
+    // Reject path traversal, uppercase, wrong lengths, non-hex, non-strings
+    const badIds: unknown[] = [
+      '',
+      'a'.repeat(31),
+      'a'.repeat(33),
+      'A'.repeat(32),
+      '../' + 'a'.repeat(29),
+      'a/b' + 'c'.repeat(29),
+      '..' + 'a'.repeat(30),
+      'g'.repeat(32),
+      '0123456789abcdef 123456789abcdef',
+      null,
+      undefined,
+      123
+    ]
+    for (const badId of badIds) {
+      assert.equal(isValidImageId(badId), false, `expected invalid image id for ${String(badId)}`)
+    }
+
+    // Valid images for all 4 allowed MIMEs
+    const validMimes: ImageMime[] = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+    for (const mime of validMimes) {
+      assert.equal(isValidDraftImage(makeImage('1', { mime })), true)
+    }
+
+    // Invalid DraftImage shapes
+    const imgBase = makeImage('1')
+    const invalidImages: unknown[] = [
+      null,
+      'img',
+      [],
+      { ...imgBase, id: '../' + 'a'.repeat(29) },
+      { ...imgBase, id: 'A'.repeat(32) },
+      { ...imgBase, id: 'a'.repeat(31) },
+      { ...imgBase, mime: 'image/svg+xml' },
+      { ...imgBase, mime: 'application/pdf' },
+      { ...imgBase, bytes: '1024' },
+      { ...imgBase, bytes: 0 },
+      { ...imgBase, bytes: -5 },
+      { ...imgBase, bytes: 12.5 },
+      { ...imgBase, bytes: Number.NaN },
+      { ...imgBase, w: 0 },
+      { ...imgBase, w: -10 },
+      { ...imgBase, w: Number.POSITIVE_INFINITY },
+      { ...imgBase, h: 0 },
+      { ...imgBase, h: '720' },
+      { ...imgBase, sha256: 'a'.repeat(63) },
+      { ...imgBase, sha256: 'A'.repeat(64) },
+      { id: imgBase.id, mime: imgBase.mime, bytes: imgBase.bytes, w: imgBase.w, h: imgBase.h }
+    ]
+    for (const bad of invalidImages) {
+      assert.equal(isValidDraftImage(bad), false, `expected invalid DraftImage for ${JSON.stringify(bad)}`)
+    }
+
+    // Valid image-only draft (text: "") and draft with 4 images
+    const fourImages = [makeImage('1'), makeImage('2'), makeImage('3'), makeImage('4')]
+    const fiveImages = [...fourImages, makeImage('5')]
+
+    const validDrafts = {
+      v: 1,
+      items: [
+        { id: 'img-only', text: '', parkedAt: 2000, updatedAt: 2000, images: [makeImage('a')] },
+        { id: 'four-imgs', text: 'hello', parkedAt: 1000, updatedAt: 1000, images: fourImages }
+      ],
+      deleted: [
+        { id: 'del-img', text: '', parkedAt: 500, deletedAt: 900, images: [makeImage('b')] }
+      ]
+    }
+    const parsedDrafts = parseDrafts(validDrafts)
+    assert.equal(parsedDrafts.status, 'ok')
+    assert.deepEqual(parsedDrafts.data, validDrafts)
+
+    // Corrupt drafts: >4 images, bad image id, non-array images, bad deleted image
+    const corruptDraftsCases: unknown[] = [
+      { v: 1, items: [{ id: '1', text: 'ok', parkedAt: 1, updatedAt: 1, images: fiveImages }], deleted: [] },
+      { v: 1, items: [{ id: '1', text: 'ok', parkedAt: 1, updatedAt: 1, images: 'nope' }], deleted: [] },
+      { v: 1, items: [{ id: '1', text: 'ok', parkedAt: 1, updatedAt: 1, images: [{ ...imgBase, id: '../evil' }] }], deleted: [] },
+      { v: 1, items: [], deleted: [{ id: 'd1', text: 'ok', parkedAt: 1, deletedAt: 2, images: fiveImages }] },
+      { v: 1, items: [], deleted: [{ id: 'd1', text: 'ok', parkedAt: 1, deletedAt: 2, images: [{ ...imgBase, bytes: 'NaN' }] }] }
+    ]
+    for (const bad of corruptDraftsCases) {
+      const res = parseDrafts(bad)
+      assert.equal(res.status, 'corrupt', `expected corrupt drafts for ${JSON.stringify(bad)}`)
+    }
+
+    // parseCompose with valid images (including empty text) & invalid images
+    const validCompose = { v: 1, text: '', updatedAt: 1000, images: [makeImage('1')] }
+    const parsedCompose = parseCompose(validCompose)
+    assert.equal(parsedCompose.status, 'ok')
+    assert.deepEqual(parsedCompose.data, validCompose)
+
+    for (const bad of [
+      { v: 1, text: '', updatedAt: 1000, images: fiveImages },
+      { v: 1, text: 'hi', updatedAt: 1000, images: [{ ...imgBase, id: 'UPPER'.padEnd(32, '0') }] },
+      { v: 1, text: 'hi', updatedAt: 1000, images: 123 }
+    ]) {
+      assert.equal(parseCompose(bad).status, 'corrupt')
+    }
+
+    // parseInboxOp with valid image-only park op & invalid park ops
+    const validParkImgOp = {
+      v: 1,
+      op: 'park',
+      id: 'p-img-1',
+      text: '',
+      at: 3000,
+      images: [makeImage('c')]
+    }
+    assert.deepEqual(parseInboxOp(validParkImgOp), validParkImgOp)
+
+    for (const badOp of [
+      { v: 1, op: 'park', id: 'p-1', text: '', at: 3000, images: [] },
+      { v: 1, op: 'park', id: 'p-1', text: 'ok', at: 3000, images: fiveImages },
+      { v: 1, op: 'park', id: 'p-1', text: '', at: 3000, images: [{ ...imgBase, id: '../a'.repeat(8) }] },
+      { v: 1, op: 'park', id: 'p-1', text: '', at: 3000, images: 'bad' }
+    ]) {
+      assert.equal(parseInboxOp(badOp), null)
+    }
+  })
+
+  test('U3-02: checkImageAddLimits enforces 10 MB per image, 4 per draft, and 300 MB total', () => {
+    // 10 MB exact -> allowed
+    assert.deepEqual(
+      checkImageAddLimits({
+        existingCount: 0,
+        incomingCount: 1,
+        bytes: MAX_IMAGE_BYTES,
+        currentTotalBytes: 0
+      }),
+      { ok: true }
+    )
+
+    // 10 MB + 1 byte -> too_big with actual bytes
+    const tooBig = checkImageAddLimits({
+      existingCount: 0,
+      incomingCount: 1,
+      bytes: MAX_IMAGE_BYTES + 1,
+      currentTotalBytes: 0
+    })
+    assert.equal(tooBig.ok, false)
+    if (!tooBig.ok) {
+      assert.equal(tooBig.reason, 'too_big')
+      if (tooBig.reason === 'too_big') {
+        assert.equal(tooBig.bytes, MAX_IMAGE_BYTES + 1)
+        assert.equal(tooBig.maxBytes, MAX_IMAGE_BYTES)
+      }
+    }
+
+    // 4th image -> allowed; 5th image -> too_many
+    assert.deepEqual(
+      checkImageAddLimits({
+        existingCount: 3,
+        incomingCount: 1,
+        bytes: 1024,
+        currentTotalBytes: 0
+      }),
+      { ok: true }
+    )
+    const tooMany = checkImageAddLimits({
+      existingCount: 4,
+      incomingCount: 1,
+      bytes: 1024,
+      currentTotalBytes: 0
+    })
+    assert.equal(tooMany.ok, false)
+    if (!tooMany.ok) {
+      assert.equal(tooMany.reason, 'too_many')
+      if (tooMany.reason === 'too_many') {
+        assert.equal(tooMany.extraCount, 1)
+      }
+    }
+
+    // Batch overflow: existing 2 + incoming 4 -> extraCount 2
+    const batchTooMany = checkImageAddLimits({
+      existingCount: 2,
+      incomingCount: 4,
+      bytes: 1024,
+      currentTotalBytes: 0
+    })
+    assert.equal(batchTooMany.ok, false)
+    if (!batchTooMany.ok && batchTooMany.reason === 'too_many') {
+      assert.equal(batchTooMany.extraCount, 2)
+    }
+
+    // 299 MB + 1 MB -> allowed; 299 MB + 2 MB -> full
+    const mb = 1024 * 1024
+    assert.deepEqual(
+      checkImageAddLimits({
+        existingCount: 0,
+        incomingCount: 1,
+        bytes: 1 * mb,
+        currentTotalBytes: 299 * mb
+      }),
+      { ok: true }
+    )
+    const full = checkImageAddLimits({
+      existingCount: 0,
+      incomingCount: 1,
+      bytes: 2 * mb,
+      currentTotalBytes: 299 * mb
+    })
+    assert.equal(full.ok, false)
+    if (!full.ok) {
+      assert.equal(full.reason, 'full')
+      if (full.reason === 'full') {
+        assert.equal(full.maxTotalBytes, MAX_IMAGES_TOTAL_BYTES)
+      }
+    }
+  })
+
+  test('U3-03: image-only & whitespace+image drafts can park; >4 images rejected; edit/finishEdit respect images', () => {
+    const img1 = makeImage('1')
+    const img2 = makeImage('2')
+    const fiveImages = [makeImage('1'), makeImage('2'), makeImage('3'), makeImage('4'), makeImage('5')]
+
+    assert.equal(canPark('', [img1]), true)
+    assert.equal(canPark('   \n\t ', [img1]), true)
+    assert.equal(canPark('', []), false)
+    assert.equal(canPark('hello', fiveImages), false)
+    assert.equal(canPark('', fiveImages), false)
+
+    // Park image-only
+    const r1 = parkDraft(createEmptyDrafts(), '', 1000, 'img-only', [img1])
+    assert.equal(r1.parked, true)
+    assert.equal(r1.item?.text, '')
+    assert.deepEqual(r1.item?.images, [img1])
+
+    // Park whitespace-only text + image -> text stored as ""
+    const r2 = parkDraft(r1.drafts, '  \n\t  ', 2000, 'ws-img', [img1, img2])
+    assert.equal(r2.parked, true)
+    assert.equal(r2.item?.text, '')
+    assert.deepEqual(r2.item?.images, [img1, img2])
+
+    // Reject > 4 images
+    const rTooMany = parkDraft(r2.drafts, 'too many', 3000, 'bad', fiveImages)
+    assert.equal(rTooMany.parked, false)
+    assert.deepEqual(rTooMany.drafts, r2.drafts)
+
+    // editDraft preserves images and clears copiedAt
+    let state = markCopied(r2.drafts, 'ws-img', 2500)
+    state = editDraft(state, 'ws-img', 'added caption', 3000)
+    assert.equal(state.items[0].text, 'added caption')
+    assert.deepEqual(state.items[0].images, [img1, img2])
+    assert.equal(state.items[0].copiedAt, undefined)
+    assert.equal(state.items[0].parkedAt, 2000)
+
+    // finishEditDraft keeps draft when text cleared to whitespace but images remain
+    const clearedText = editDraft(state, 'ws-img', '   ', 3500)
+    const finishedWithImages = finishEditDraft(clearedText, 'ws-img')
+    assert.equal(finishedWithImages.removedEmpty, false)
+    assert.equal(finishedWithImages.drafts.items.length, 2)
+
+    // editDraftImages clears copiedAt, removes empty array, and then finishEditDraft removes empty draft
+    let withCopied = markCopied(finishedWithImages.drafts, 'ws-img', 3600)
+    const removedImgs = editDraftImages(withCopied, 'ws-img', [], 3700)
+    assert.equal(removedImgs.items[0].images, undefined)
+    assert.equal('images' in removedImgs.items[0], false)
+    assert.equal(removedImgs.items[0].copiedAt, undefined)
+    assert.equal(removedImgs.items[0].parkedAt, 2000)
+    assert.equal(removedImgs.items[0].updatedAt, 3700)
+
+    const finishedNowEmpty = finishEditDraft(removedImgs, 'ws-img')
+    assert.equal(finishedNowEmpty.removedEmpty, true)
+    assert.deepEqual(
+      finishedNowEmpty.drafts.items.map((item) => item.id),
+      ['img-only']
+    )
+
+    // createCompose with images
+    const compose = createCompose('', 4000, [img1])
+    assert.equal(compose.text, '')
+    assert.deepEqual(compose.images, [img1])
+  })
+
+  test('U3-04: sequential copy order for text-only, text+2 images, 2 images-only, and wrap-around with V5 labels', () => {
+    const img1 = makeImage('1')
+    const img2 = makeImage('2')
+    const zh = getMessages('zh-CN')
+
+    // Text only
+    const textOnly = { text: 'hello' }
+    const seqText = getCopySequence(textOnly)
+    assert.deepEqual(seqText, [{ kind: 'text', step: 1, total: 1 }])
+    assert.equal(nextCopyStepIndex(textOnly, 0), 0)
+
+    // Text + 2 images -> text (1/3) -> img1 (2/3) -> img2 (3/3) -> text (1/3)
+    const mixed = { text: 'hello', images: [img1, img2] }
+    const seqMixed = getCopySequence(mixed)
+    assert.deepEqual(seqMixed, [
+      { kind: 'text', step: 1, total: 3 },
+      { kind: 'image', imageIndex: 0, image: img1, step: 2, total: 3 },
+      { kind: 'image', imageIndex: 1, image: img2, step: 3, total: 3 }
+    ])
+    assert.equal(nextCopyStepIndex(mixed, 0), 1)
+    assert.equal(nextCopyStepIndex(mixed, 1), 2)
+    assert.equal(nextCopyStepIndex(mixed, 2), 0)
+
+    // Exact V5 labels
+    assert.equal(zh.copyTextStep(seqMixed[0].step, seqMixed[0].total), '复制文字（1/3）')
+    assert.equal(zh.copyImageStep(1, seqMixed[1].step, seqMixed[1].total), '复制图片 1（2/3）')
+    assert.equal(zh.copyImageStep(2, seqMixed[2].step, seqMixed[2].total), '复制图片 2（3/3）')
+
+    // 2 images only -> img1 (1/2) -> img2 (2/2) -> img1 (1/2)
+    const twoImgs = { text: '', images: [img1, img2] }
+    const seqImgs = getCopySequence(twoImgs)
+    assert.deepEqual(seqImgs, [
+      { kind: 'image', imageIndex: 0, image: img1, step: 1, total: 2 },
+      { kind: 'image', imageIndex: 1, image: img2, step: 2, total: 2 }
+    ])
+    assert.equal(nextCopyStepIndex(twoImgs, 0), 1)
+    assert.equal(nextCopyStepIndex(twoImgs, 1), 0)
+
+    // Empty item
+    assert.deepEqual(getCopySequence({ text: '' }), [])
+    assert.equal(nextCopyStepIndex({ text: '' }, 0), 0)
+  })
+
+  test('U3-05: clampCopyStepIndex resets out-of-bounds indices to 0 while keeping valid index on failure', () => {
+    const img1 = makeImage('1')
+    const img2 = makeImage('2')
+    const mixed = { text: 'hello', images: [img1, img2] }
+
+    // Valid step index 1 stays 1 (e.g., on copy failure, step does NOT advance)
+    assert.equal(clampCopyStepIndex(mixed, 1), 1)
+    assert.equal(clampCopyStepIndex(mixed, 2), 2)
+
+    // Out of bounds / negative / non-integer -> reset to 0
+    assert.equal(clampCopyStepIndex(mixed, -1), 0)
+    assert.equal(clampCopyStepIndex(mixed, 3), 0)
+    assert.equal(clampCopyStepIndex(mixed, 99), 0)
+    assert.equal(clampCopyStepIndex(mixed, Number.NaN), 0)
+    assert.equal(clampCopyStepIndex(mixed, 1.5), 0)
+
+    // If image removed so sequence shrinks from 3 to 1, previous index 2 clamps to 0
+    const shrunk = { text: 'hello' }
+    assert.equal(clampCopyStepIndex(shrunk, 2), 0)
+    assert.equal(nextCopyStepIndex(shrunk, 2), 0)
+  })
+
+  test('U3-06: delete, restore, and clearCopied preserve images and report orphaned image IDs on eviction', () => {
+    const imgA = makeImage('a')
+    const imgB = makeImage('b')
+    const imgShared = makeImage('c')
+
+    // Delete & restore preserve images
+    let state = parkDraft(createEmptyDrafts(), 'with imgs', 1000, 'd-1', [imgA, imgB]).drafts
+    const delRes = deleteDraft(state, 'd-1', 2000)
+    assert.deepEqual(delRes.drafts.deleted[0].images, [imgA, imgB])
+    assert.equal(delRes.evictedDeleted.length, 0)
+
+    const restoredRes = restoreDeleted(delRes.drafts, 'd-1', 3000)
+    assert.deepEqual(restoredRes.restored?.images, [imgA, imgB])
+    assert.deepEqual(restoredRes.drafts.items[0].images, [imgA, imgB])
+    assert.equal(restoredRes.drafts.items[0].copiedAt, undefined)
+
+    // Eviction when deleting 21st draft -> collectOrphanedImageIds returns evicted IDs not referenced elsewhere
+    let fullDel = createEmptyDrafts()
+    // Oldest deleted item has imgA (unique) and imgShared (also kept in an active item)
+    fullDel = parkDraft(fullDel, 'oldest', 100, 'old-1', [imgA, imgShared]).drafts
+    fullDel = deleteDraft(fullDel, 'old-1', 500).drafts
+    fullDel = parkDraft(fullDel, 'active-shared', 150, 'active-1', [imgShared]).drafts
+    for (let i = 2; i <= 20; i += 1) {
+      fullDel = parkDraft(fullDel, `d-${i}`, 200 + i, `old-${i}`).drafts
+      fullDel = deleteDraft(fullDel, `old-${i}`, 500 + i).drafts
+    }
+    assert.equal(fullDel.deleted.length, MAX_DELETED_ITEMS)
+
+    fullDel = parkDraft(fullDel, 'new-del', 900, 'new-1', [imgB]).drafts
+    const evictRes = deleteDraft(fullDel, 'new-1', 1000)
+    assert.equal(evictRes.evictedDeleted.length, 1)
+    assert.equal(evictRes.evictedDeleted[0].id, 'old-1')
+    assert.deepEqual(
+      collectOrphanedImageIds(evictRes.evictedDeleted, evictRes.drafts),
+      [imgA.id]
+    )
+
+    // Eviction via clearCopiedDrafts (parkDraft prepends, so c-1 is oldest and evicted with pd-1, while c-21 stays at deleted[0])
+    let clearState = createEmptyDrafts()
+    clearState = parkDraft(clearState, 'prev-del', 100, 'pd-1', [imgA]).drafts
+    clearState = deleteDraft(clearState, 'pd-1', 200).drafts
+    for (let i = 1; i <= 21; i += 1) {
+      const imgs = i === 1 ? [imgB] : i === 21 ? [imgShared] : undefined
+      clearState = parkDraft(clearState, `copied-${i}`, 300 + i, `c-${i}`, imgs).drafts
+      clearState = markCopied(clearState, `c-${i}`, 400 + i)
+    }
+    const cleared = clearCopiedDrafts(clearState, 5000)
+    assert.equal(cleared.clearedCount, 21)
+    assert.equal(cleared.drafts.deleted.length, MAX_DELETED_ITEMS)
+    assert.deepEqual(cleared.drafts.deleted[0].images, [imgShared])
+    assert.equal(cleared.evictedDeleted.length, 2)
+    const orphaned = collectOrphanedImageIds(cleared.evictedDeleted, cleared.drafts)
+    assert.deepEqual(orphaned.sort(), [imgA.id, imgB.id].sort())
+  })
+
+  test('U3-07: collectReferencedImageIds gathers IDs across items, deleted, compose, and unmerged inbox park ops', () => {
+    const imgItem = makeImage('1')
+    const imgDeleted = makeImage('2')
+    const imgCompose = makeImage('3')
+    const imgInboxOp = makeImage('4')
+    const imgInboxEntry = makeImage('5')
+    const imgUnreferenced = makeImage('6')
+
+    let drafts = parkDraft(createEmptyDrafts(), 'active', 1000, 'd-1', [imgItem]).drafts
+    drafts = parkDraft(drafts, 'to-del', 2000, 'd-2', [imgDeleted]).drafts
+    drafts = deleteDraft(drafts, 'd-2', 3000).drafts
+
+    const compose = createCompose('typing', 4000, [imgCompose])
+    const parkOp: InboxOp = {
+      v: 1,
+      op: 'park',
+      id: 'in-1',
+      text: '',
+      at: 5000,
+      images: [imgInboxOp]
+    }
+    const parkEntry: InboxEntry = {
+      key: makeInboxKey(5100, 'in-2'),
+      op: {
+        v: 1,
+        op: 'park',
+        id: 'in-2',
+        text: 'from bar',
+        at: 5100,
+        images: [imgInboxEntry]
+      }
+    }
+    const copiedOp: InboxOp = {
+      v: 1,
+      op: 'copied',
+      id: 'd-1',
+      text: 'active',
+      at: 5200
+    }
+
+    const referenced = collectReferencedImageIds({
+      drafts,
+      compose,
+      inboxOps: [parkOp, parkEntry, copiedOp]
+    })
+
+    assert.equal(referenced.has(imgItem.id), true)
+    assert.equal(referenced.has(imgDeleted.id), true)
+    assert.equal(referenced.has(imgCompose.id), true)
+    assert.equal(referenced.has(imgInboxOp.id), true)
+    assert.equal(referenced.has(imgInboxEntry.id), true)
+    assert.equal(referenced.has(imgUnreferenced.id), false)
+    assert.equal(referenced.size, 5)
+  })
+
+  test('U3-08: fitDraftsBudget evicts oldest deleted first to <= 240,000 bytes and rejects when items alone exceed budget', () => {
+    const longZh = '中'.repeat(MAX_DRAFT_LENGTH) // 15,000 UTF-8 bytes each
+
+    // 10 items + 20 deleted (~450 KB total) -> evicts oldest deleted until <= 240,000 bytes; items untouched
+    let state = createEmptyDrafts()
+    for (let i = 1; i <= 20; i += 1) {
+      state = parkDraft(state, longZh, i * 100, `del-${i}`).drafts
+      state = deleteDraft(state, `del-${i}`, 10_000 + i).drafts
+    }
+    for (let i = 1; i <= 10; i += 1) {
+      state = parkDraft(state, longZh, 20_000 + i, `item-${i}`).drafts
+    }
+    const beforeSnapshot = cloneDrafts(state)
+    assert.ok(measureDraftsBytes(state) > DRAFTS_BUDGET_BYTES)
+
+    const fitted = fitDraftsBudget(state)
+    assert.equal(fitted.ok, true)
+    if (fitted.ok) {
+      assert.ok(fitted.bytes <= DRAFTS_BUDGET_BYTES)
+      assert.equal(measureDraftsBytes(fitted.drafts), fitted.bytes)
+      // Parked items are completely untouched
+      assert.deepEqual(fitted.drafts.items, beforeSnapshot.items)
+      // Evicted from oldest end of deleted (del-1, del-2, ...)
+      assert.ok(fitted.evictedDeleted.length > 0)
+      assert.equal(fitted.evictedDeleted[0].id, 'del-1')
+      assert.equal(fitted.drafts.deleted[0].id, 'del-20')
+      assert.equal(fitted.drafts.deleted.length + fitted.evictedDeleted.length, 20)
+    }
+    // Original state is NOT mutated
+    assert.deepEqual(state, beforeSnapshot)
+
+    // 17 items of 5,000 Chinese chars (~255 KB > 240,000) with 0 deleted -> ok: false, unmutated
+    let overItems = createEmptyDrafts()
+    for (let i = 1; i <= 17; i += 1) {
+      overItems = parkDraft(overItems, longZh, i * 100, `big-${i}`).drafts
+    }
+    const overBefore = cloneDrafts(overItems)
+    const rejected = fitDraftsBudget(overItems)
+    assert.equal(rejected.ok, false)
+    assert.ok(rejected.bytes > DRAFTS_BUDGET_BYTES)
+    assert.deepEqual(overItems, overBefore)
+
+    // Small drafts -> ok immediately with 0 evicted
+    const small = parkDraft(createEmptyDrafts(), 'short', 1000, 's-1').drafts
+    const smallRes = fitDraftsBudget(small)
+    assert.equal(smallRes.ok, true)
+    if (smallRes.ok) {
+      assert.equal(smallRes.evictedDeleted.length, 0)
+      assert.deepEqual(smallRes.drafts, small)
+    }
+  })
+
+  test('U3-09: getDraftPreviewLabel and formatImageSize format text+image, image-only, and deleted previews in zh/en', () => {
+    const img1 = makeImage('1')
+    const img2 = makeImage('2')
+
+    // Text + 2 images
+    assert.equal(
+      getDraftPreviewLabel({ text: '检查测试计划', images: [img1, img2] }, 'zh-CN'),
+      '检查测试计划 ［图片 2 张］'
+    )
+    assert.equal(
+      getDraftPreviewLabel({ text: 'check test plan', images: [img1, img2] }, 'en-US'),
+      'check test plan [2 images]'
+    )
+    assert.equal(
+      getDraftPreviewLabel({ text: 'check test plan', images: [img1] }, 'en-US'),
+      'check test plan [1 image]'
+    )
+
+    // Image-only (1 image vs 2 images)
+    assert.equal(getDraftPreviewLabel({ text: '', images: [img1] }, 'zh-CN'), '［图片］')
+    assert.equal(getDraftPreviewLabel({ text: '', images: [img1] }, 'en-US'), '[Image]')
+    assert.equal(getDraftPreviewLabel({ text: '', images: [img1, img2] }, 'zh-CN'), '［图片 2 张］')
+    assert.equal(getDraftPreviewLabel({ text: '', images: [img1, img2] }, 'en-US'), '[2 images]')
+
+    // Text-only unchanged
+    assert.equal(getDraftPreviewLabel({ text: '纯文字草稿' }, 'zh-CN'), '纯文字草稿')
+    assert.equal(getDraftPreviewLabel({ text: '' }, 'zh-CN'), '')
+
+    // Deleted item preview with images
+    const delItem = deleteDraft(
+      parkDraft(createEmptyDrafts(), '旧草稿内容', 1000, 'd-1', [img1, img2]).drafts,
+      'd-1',
+      2000
+    ).drafts.deleted[0]
+    assert.equal(getDraftPreviewLabel(delItem, 'zh-CN'), '旧草稿内容 ［图片 2 张］')
+
+    // formatImageSize
+    assert.equal(formatImageSize(0), '0 B')
+    assert.equal(formatImageSize(512), '512 B')
+    assert.equal(formatImageSize(1024), '1 KB')
+    assert.equal(formatImageSize(65536), '64 KB')
+    assert.equal(formatImageSize(1024 * 1024), '1.0 MB')
+    assert.equal(formatImageSize(Math.round(12.1 * 1024 * 1024)), '12.1 MB')
+  })
+
+  test('U3-11: image duplicate detection (decideParkImages, hasDuplicateImageHash) and applyInbox with images (W3-09)', () => {
+    const imgA = makeImage('a')
+    const imgACloneDifferentId = makeImage('b', { sha256: imgA.sha256 })
+    const imgB = makeImage('c')
+    const imgDeletedOnly = makeImage('d')
+
+    let drafts = createEmptyDrafts()
+    // Active image-only draft with [imgA]
+    drafts = parkDraft(drafts, '', 1000, 'img-only-a', [imgA]).drafts
+    // Active text+image draft with [imgB]
+    drafts = parkDraft(drafts, 'has text', 2000, 'text-and-b', [imgB]).drafts
+    // Deleted image-only draft with [imgDeletedOnly]
+    drafts = parkDraft(drafts, '', 1500, 'del-img', [imgDeletedOnly]).drafts
+    drafts = deleteDraft(drafts, 'del-img', 2500).drafts
+
+    // Same sha256 on image-only item in items -> duplicate
+    const dup = decideParkImages(drafts, [imgACloneDifferentId])
+    assert.equal(dup.kind, 'duplicate')
+    if (dup.kind === 'duplicate') {
+      assert.equal(dup.existing.id, 'img-only-a')
+    }
+
+    // Different set (extra image) -> park
+    const diffSet = decideParkImages(drafts, [imgA, imgB])
+    assert.equal(diffSet.kind, 'park')
+
+    // Multi-image order-independent hash match
+    const withPair = parkDraft(drafts, '', 3000, 'pair', [imgA, imgB]).drafts
+    const pairDup = decideParkImages(withPair, [imgB, imgACloneDifferentId])
+    assert.equal(pairDup.kind, 'duplicate')
+    if (pairDup.kind === 'duplicate') {
+      assert.equal(pairDup.existing.id, 'pair')
+    }
+
+    // Matches deleted image-only item ONLY -> NOT duplicate, parks normally
+    const delMatch = decideParkImages(drafts, [imgDeletedOnly])
+    assert.equal(delMatch.kind, 'park')
+
+    // Matches text+image item -> NOT duplicate (only compares image-only items)
+    const textMatch = decideParkImages(drafts, [imgB])
+    assert.equal(textMatch.kind, 'park')
+
+    // hasDuplicateImageHash within a single draft
+    assert.equal(hasDuplicateImageHash([imgA], imgA.sha256), true)
+    assert.equal(hasDuplicateImageHash([imgA], imgB.sha256), false)
+    assert.equal(hasDuplicateImageHash(undefined, imgA.sha256), false)
+    assert.equal(hasDuplicateImageHash([], imgA.sha256), false)
+
+    // W3-09: applyInbox preserves images on park (idempotent) and marks copied on image-only draft
+    const inboxEntries: InboxEntry[] = [
+      {
+        key: makeInboxKey(4000, 'in-img'),
+        op: { v: 1, op: 'park', id: 'in-img', text: '', at: 4000, images: [imgB] }
+      },
+      {
+        key: makeInboxKey(4100, 'in-img-c'),
+        op: { v: 1, op: 'copied', id: 'in-img', text: '', at: 4100 }
+      }
+    ]
+    const mergedOnce = applyInbox(drafts, inboxEntries)
+    assert.equal(mergedOnce.items[0].id, 'in-img')
+    assert.equal(mergedOnce.items[0].text, '')
+    assert.deepEqual(mergedOnce.items[0].images, [imgB])
+    assert.equal(mergedOnce.items[0].copiedAt, 4100)
+    assert.deepEqual(applyInbox(mergedOnce, inboxEntries), mergedOnce)
+  })
+
+  test('U3-12: concurrent write budget check rejects over-budget inbox merge until space is freed', () => {
+    const longZh = '中'.repeat(MAX_DRAFT_LENGTH) // 15,000 UTF-8 bytes each
+
+    // Build drafts right under budget: 15 items (~225 KB <= 240,000)
+    let drafts = createEmptyDrafts()
+    for (let i = 1; i <= 15; i += 1) {
+      drafts = parkDraft(drafts, longZh, i * 100, `item-${i}`).drafts
+    }
+    const baseFit = fitDraftsBudget(drafts)
+    assert.equal(baseFit.ok, true)
+
+    // Pending inbox has 2 large park ops (~30 KB -> total ~255 KB > 240,000)
+    const pendingInbox: InboxEntry[] = [
+      { key: makeInboxKey(9001, 'in-1'), op: { v: 1, op: 'park', id: 'in-1', text: longZh, at: 9001 } },
+      { key: makeInboxKey(9002, 'in-2'), op: { v: 1, op: 'park', id: 'in-2', text: longZh, at: 9002 } }
+    ]
+
+    // Merge attempt exceeds budget -> ok: false (caller leaves inbox intact and does not write drafts)
+    const attempted = fitDraftsBudget(applyInbox(drafts, pendingInbox))
+    assert.equal(attempted.ok, false)
+    assert.ok(attempted.bytes > DRAFTS_BUDGET_BYTES)
+
+    // Free space by removing 3 items (and emptying deleted), then retry merge -> succeeds!
+    const freed: DraftsData = {
+      v: 1,
+      items: drafts.items.slice(0, 12),
+      deleted: []
+    }
+    const retried = fitDraftsBudget(applyInbox(freed, pendingInbox))
+    assert.equal(retried.ok, true)
+    if (retried.ok) {
+      assert.ok(retried.bytes <= DRAFTS_BUDGET_BYTES)
+      assert.equal(retried.drafts.items[0].id, 'in-2')
+      assert.equal(retried.drafts.items[1].id, 'in-1')
+      assert.equal(retried.drafts.items.length, 14)
+    }
   })
 })

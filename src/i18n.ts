@@ -17,6 +17,7 @@ export interface StatusBarMessages {
     readonly duplicate: string
     readonly noText: string
     readonly tooLong: string
+    readonly imageTooBig: string
     readonly failed: string
   }
   readonly copyResultLabels: {
@@ -27,22 +28,29 @@ export interface StatusBarMessages {
   readonly lastLine: (time: string, detail: string) => string
   readonly parkLast: {
     readonly parked: (preview: string) => string
+    readonly parkedImage: (w: number, h: number, sizeLabel: string) => string
     readonly duplicate: (ago: string) => string
     readonly noText: string
     readonly tooLong: (formattedLength: string, formattedMax: string) => string
     readonly tooLarge: (formattedMax: string) => string
+    readonly imageTooBig: (sizeLabel: string) => string
+    readonly imagesFull: string
+    readonly budgetFull: string
     readonly readFailed: string
     readonly saveFailed: string
   }
   readonly copyLast: {
     readonly copied: (preview: string) => string
+    readonly copiedImage: string
+    readonly copiedTextWithImages: (preview: string, imageCount: number) => string
     readonly noDrafts: string
     readonly failed: string
+    readonly copyImageFailed: string
   }
   readonly countOpenMissedLast: string
   readonly parkTooltip: (lastLine?: string) => string
   readonly copyTooltip: (
-    latest?: { preview: string; copiedAgo?: string } | null,
+    latest?: { preview: string; copiedAgo?: string; imageCount?: number } | null,
     lastLine?: string
   ) => string
   readonly countTooltipWithDrafts: (
@@ -96,6 +104,41 @@ export interface Messages {
   readonly statusBarText: (n: number) => string
   readonly tooltipWithDrafts: (n: number, latestPreview: string, fallback?: boolean) => string
   readonly tooltipEmpty: (fallback?: boolean) => string
+  readonly composerPlaceholderV5: string
+  readonly editPlaceholderV5: string
+  readonly doneButton: string
+  readonly clickToEdit: string
+  readonly recentlyDeletedFooterV5: string
+  readonly copyTextStep: (step: number, total: number) => string
+  readonly copyImageOnly: string
+  readonly copyImageStep: (imgNum: number, step: number, total: number) => string
+  readonly saveImageStep: (imgNum: number, step: number, total: number) => string
+  readonly imageCounter: (i: number, n: number) => string
+  readonly saveAsButton: string
+  readonly prevImage: string
+  readonly nextImage: string
+  readonly closeButton: string
+  readonly missingImage: string
+  readonly removeImageLabel: string
+  readonly imageBadge: (n: number) => string
+  readonly imageOnlyPreview: string
+  readonly copyLatestImagesSuffix: (n: number) => string
+  readonly copiedTextOnlyNotice: string
+  readonly copiedTextNextImageNotice: string
+  readonly copiedImageNextImageNotice: (i: number, next: number) => string
+  readonly copiedImageDoneNotice: (i: number) => string
+  readonly copyImageFailedNotice: string
+  readonly imageTooBigNotice: (sizeLabel: string) => string
+  readonly tooManyImagesNotice: (extraCount: number) => string
+  readonly imagesFullNotice: string
+  readonly imageReadFailedNotice: string
+  readonly imageSaveFailedNotice: string
+  readonly duplicateImageNotice: string
+  readonly savedImageNextNotice: (i: number, next?: number) => string
+  readonly imageRemovedNotice: string
+  readonly budgetFullParkNotice: string
+  readonly budgetFullRestoreNotice: string
+  readonly budgetFullEditNotice: string
   readonly statusBar: StatusBarMessages
 }
 
@@ -176,6 +219,46 @@ const ZH_MESSAGES: Messages = {
       'On Deck · 还没有停放的草稿',
       fallback ? '在右侧栏点 ✎ 标签打开 On Deck' : '点击打开 On Deck'
     ].join('\n'),
+  composerPlaceholderV5: '想到别的事？写在这里，或 ⌘V 粘贴截图',
+  editPlaceholderV5: '写点什么，或 ⌘V 粘贴图片',
+  doneButton: '完成',
+  clickToEdit: '点击编辑',
+  recentlyDeletedFooterV5: '只留最近的，最多 20 条。',
+  copyTextStep: (step, total) => `复制文字（${step}/${total}）`,
+  copyImageOnly: '复制图片',
+  copyImageStep: (imgNum, step, total) => `复制图片 ${imgNum}（${step}/${total}）`,
+  saveImageStep: (imgNum, step, total) => `另存为图片 ${imgNum}（${step}/${total}）`,
+  imageCounter: (i, n) => `图片 ${i} / ${n}`,
+  saveAsButton: '另存为…',
+  prevImage: '上一张',
+  nextImage: '下一张',
+  closeButton: '关闭',
+  missingImage: '图片不见了',
+  removeImageLabel: '移除图片',
+  imageBadge: (n) => `［图片 ${n} 张］`,
+  imageOnlyPreview: '［图片］',
+  copyLatestImagesSuffix: (n) => `· 图片 ${n} 张`,
+  copiedTextOnlyNotice: '已复制，到输入框按 ⌘V 粘贴。',
+  copiedTextNextImageNotice: '已复制文字。到输入框 ⌘V 后，回来点「复制图片 1」。',
+  copiedImageNextImageNotice: (i, next) =>
+    `已复制图片 ${i}，到输入框按 ⌘V 粘贴。之后回来点「复制图片 ${next}」。`,
+  copiedImageDoneNotice: (i) => `已复制图片 ${i}，到输入框按 ⌘V 粘贴。`,
+  copyImageFailedNotice: '没能把图片放进剪贴板。点「另存为…」存成文件，再拖进输入框。',
+  imageTooBigNotice: (sizeLabel) => `这张图片 ${sizeLabel}，每张最多 10 MB，没有加进来。`,
+  tooManyImagesNotice: (extraCount) => `一条草稿最多 4 张图片，多出的 ${extraCount} 张没加进来。`,
+  imagesFullNotice: 'On Deck 的图片已经占满 300 MB，删掉几条带图片的草稿再加。',
+  imageReadFailedNotice: '没能读到这张图片，没有加进来。可以再粘贴一次。',
+  imageSaveFailedNotice: '图片没存上。文字还在；图片可以再粘贴一次。',
+  duplicateImageNotice: '这张图片已经在这条草稿里了，没有重复添加。',
+  savedImageNextNotice: (i, next) =>
+    next !== undefined
+      ? `图片 ${i} 已存成文件，把它拖进输入框。之后回来点「另存为图片 ${next}」。`
+      : `图片 ${i} 已存成文件，把它拖进输入框。`,
+  imageRemovedNotice: '已移除 1 张图片',
+  budgetFullParkNotice: 'On Deck 存不下更多草稿了。删掉几条长草稿再停放；你写的字还在输入框里。',
+  budgetFullRestoreNotice: 'On Deck 存不下更多草稿了。删掉几条长草稿再恢复；这条还在「最近删除」里。',
+  budgetFullEditNotice:
+    'On Deck 存不下更多草稿了，这次修改没保存。删掉几条长草稿，再点「重试保存」；先别关 Orca。',
   statusBar: {
     parkLabel: '停放剪贴板',
     copyLabel: '复制最新',
@@ -185,6 +268,7 @@ const ZH_MESSAGES: Messages = {
       duplicate: '已停放过',
       noText: '没有文字',
       tooLong: '太长了',
+      imageTooBig: '图片太大',
       failed: '停放失败'
     },
     copyResultLabels: {
@@ -195,19 +279,29 @@ const ZH_MESSAGES: Messages = {
     lastLine: (time, detail) => `上次 ${time}：${detail}`,
     parkLast: {
       parked: (preview) => `已停放「${preview}」。点回输入框继续打字`,
+      parkedImage: (w, h, sizeLabel) =>
+        `已停放一张图片（${w}×${h} · ${sizeLabel}）。点回输入框继续打字`,
       duplicate: (ago) => `这段已经在 On Deck 里了（${ago}停放），没有重复添加`,
       noText: '剪贴板里没有文字（空的，或是图片、文件），没有停放',
       tooLong: (formattedLength, formattedMax) =>
         `剪贴板有 ${formattedLength} 字，草稿最多 ${formattedMax} 字；没有停放，剪贴板没动`,
       tooLarge: (formattedMax) =>
         `剪贴板超过 1 MB，草稿最多 ${formattedMax} 字；没有停放，剪贴板没动`,
+      imageTooBig: (sizeLabel) => `剪贴板里的图片 ${sizeLabel}，每张最多 10 MB；没有停放`,
+      imagesFull: 'On Deck 的图片已经占满 300 MB；没有停放',
+      budgetFull: 'On Deck 存不下更多草稿了；删掉几条长草稿再停放',
       readFailed: '没读到剪贴板。剪贴板里的文字还在，可以再点一次',
       saveFailed: '没存上。剪贴板里的文字还在，可以再点一次'
     },
     copyLast: {
       copied: (preview) => `已复制「${preview}」。先点回输入框，再按 ⌘V`,
+      copiedImage: '已复制一张图片。先点回输入框，再按 ⌘V',
+      copiedTextWithImages: (preview, imageCount) =>
+        `已复制「${preview}」。这条还有 ${imageCount} 张图片，到面板里复制`,
       noDrafts: '还没有停放的草稿，没有复制',
-      failed: '没能写进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，在面板里手动复制'
+      failed: '没能写进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，在面板里手动复制',
+      copyImageFailed:
+        '没能把图片放进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，另存为文件'
     },
     countOpenMissedLast: '没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点',
     parkTooltip: (lastLine) =>
@@ -219,19 +313,23 @@ const ZH_MESSAGES: Messages = {
         ],
         lastLine
       ),
-    copyTooltip: (latest, lastLine) =>
-      appendOptionalLine(
-        [
-          '复制最新一条',
-          latest
-            ? latest.copiedAgo
-              ? `「${latest.preview}」 · 已复制过 ${latest.copiedAgo}`
-              : `「${latest.preview}」`
-            : '还没有停放的草稿',
-          '复制后先点回输入框，再按 ⌘V'
-        ],
+    copyTooltip: (latest, lastLine) => {
+      let secondLine = '还没有停放的草稿'
+      if (latest) {
+        const parts = [`「${latest.preview}」`]
+        if (latest.copiedAgo) {
+          parts.push(`· 已复制过 ${latest.copiedAgo}`)
+        }
+        if (latest.imageCount && latest.imageCount > 0) {
+          parts.push(`· 图片 ${latest.imageCount} 张`)
+        }
+        secondLine = parts.join(' ')
+      }
+      return appendOptionalLine(
+        ['复制最新一条', secondLine, '复制后先点回输入框，再按 ⌘V'],
         lastLine
-      ),
+      )
+    },
     countTooltipWithDrafts: (n, latestPreview, fallback = false, lastLine) =>
       appendOptionalLine(
         [
@@ -317,6 +415,55 @@ const EN_MESSAGES: Messages = {
       'On Deck · No parked drafts yet',
       fallback ? 'Click the ✎ tab in the right sidebar to open On Deck' : 'Click to open On Deck'
     ].join('\n'),
+  composerPlaceholderV5:
+    'Something else on your mind? Write here, or press ⌘V to paste a screenshot',
+  editPlaceholderV5: 'Write something, or press ⌘V to paste an image',
+  doneButton: 'Done',
+  clickToEdit: 'Click to edit',
+  recentlyDeletedFooterV5: 'Keeps the most recent, up to 20.',
+  copyTextStep: (step, total) => `Copy text (${step}/${total})`,
+  copyImageOnly: 'Copy image',
+  copyImageStep: (imgNum, step, total) => `Copy image ${imgNum} (${step}/${total})`,
+  saveImageStep: (imgNum, step, total) => `Save image ${imgNum} as… (${step}/${total})`,
+  imageCounter: (i, n) => `Image ${i} / ${n}`,
+  saveAsButton: 'Save as…',
+  prevImage: 'Previous',
+  nextImage: 'Next',
+  closeButton: 'Close',
+  missingImage: 'Image missing',
+  removeImageLabel: 'Remove image',
+  imageBadge: (n) => `[${n} ${n === 1 ? 'image' : 'images'}]`,
+  imageOnlyPreview: '[Image]',
+  copyLatestImagesSuffix: (n) => `· ${n} ${n === 1 ? 'image' : 'images'}`,
+  copiedTextOnlyNotice: 'Copied. Press ⌘V in your input box to paste.',
+  copiedTextNextImageNotice:
+    'Copied text. Paste with ⌘V in your input box, then come back and click "Copy image 1".',
+  copiedImageNextImageNotice: (i, next) =>
+    `Copied image ${i}. Press ⌘V in your input box to paste, then come back and click "Copy image ${next}".`,
+  copiedImageDoneNotice: (i) => `Copied image ${i}. Press ⌘V in your input box to paste.`,
+  copyImageFailedNotice:
+    'Could not copy image to clipboard. Click "Save as…" to save it as a file, then drag it into your input box.',
+  imageTooBigNotice: (sizeLabel) =>
+    `This image is ${sizeLabel} (max 10 MB per image), so it wasn't added.`,
+  tooManyImagesNotice: (extraCount) =>
+    `Up to 4 images per draft; ${extraCount} extra ${extraCount === 1 ? 'image was' : 'images were'} not added.`,
+  imagesFullNotice:
+    'On Deck image storage is full (300 MB). Delete a few drafts with images and try again.',
+  imageReadFailedNotice: "Could not read this image, so it wasn't added. Try pasting again.",
+  imageSaveFailedNotice:
+    'Could not save the image. Your text is still here; try pasting the image again.',
+  duplicateImageNotice: "This image is already in this draft, so it wasn't added again.",
+  savedImageNextNotice: (i, next) =>
+    next !== undefined
+      ? `Saved image ${i} as a file. Drag it into your input box, then come back and click "Save image ${next} as…".`
+      : `Saved image ${i} as a file. Drag it into your input box.`,
+  imageRemovedNotice: 'Removed 1 image.',
+  budgetFullParkNotice:
+    'On Deck is full. Delete a few long drafts, then park again. Your text is still in the box.',
+  budgetFullRestoreNotice:
+    'On Deck is full. Delete a few long drafts, then restore again. This draft is still in Recently deleted.',
+  budgetFullEditNotice:
+    'On Deck is full, so this edit was not saved. Delete a few long drafts and click "Retry save"; please do not close Orca yet.',
   statusBar: {
     parkLabel: 'Park clipboard',
     copyLabel: 'Copy latest',
@@ -326,6 +473,7 @@ const EN_MESSAGES: Messages = {
       duplicate: 'Already parked',
       noText: 'No text',
       tooLong: 'Too long',
+      imageTooBig: 'Image too big',
       failed: 'Park failed'
     },
     copyResultLabels: {
@@ -336,19 +484,30 @@ const EN_MESSAGES: Messages = {
     lastLine: (time, detail) => `Last ${time}: ${detail}`,
     parkLast: {
       parked: (preview) => `Parked "${preview}". Click back into your input box to keep typing`,
+      parkedImage: (w, h, sizeLabel) =>
+        `Parked an image (${w}×${h} · ${sizeLabel}). Click back into your input box to keep typing`,
       duplicate: (ago) => `Already in On Deck (parked ${ago}); not added again`,
       noText: 'No text in clipboard (empty, image, or file); nothing parked',
       tooLong: (formattedLength, formattedMax) =>
         `Clipboard has ${formattedLength} chars, max draft is ${formattedMax}; nothing parked and clipboard unchanged`,
       tooLarge: (formattedMax) =>
         `Clipboard exceeds 1 MB, max draft is ${formattedMax} chars; nothing parked and clipboard unchanged`,
+      imageTooBig: (sizeLabel) =>
+        `Clipboard image is ${sizeLabel} (max 10 MB per image); nothing parked`,
+      imagesFull: 'On Deck image storage is full (300 MB); nothing parked',
+      budgetFull: 'On Deck is full; delete a few long drafts, then park again',
       readFailed: 'Could not read clipboard. Your clipboard text is still there; try clicking again',
       saveFailed: 'Could not save. Your clipboard text is still there; try clicking again'
     },
     copyLast: {
       copied: (preview) => `Copied "${preview}". Click back into your input box, then press ⌘V`,
+      copiedImage: 'Copied an image. Click back into your input box, then press ⌘V',
+      copiedTextWithImages: (preview, imageCount) =>
+        `Copied "${preview}". This draft also has ${imageCount} ${imageCount === 1 ? 'image' : 'images'}; open the panel to copy`,
       noDrafts: 'No parked drafts yet; nothing copied',
-      failed: 'Could not copy to clipboard. Open On Deck in a workspace or 1:1 bot chat to copy manually'
+      failed: 'Could not copy to clipboard. Open On Deck in a workspace or 1:1 bot chat to copy manually',
+      copyImageFailed:
+        'Could not copy image to clipboard. Open On Deck in a workspace or 1:1 bot chat to save it as a file'
     },
     countOpenMissedLast:
       'Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat',
@@ -361,19 +520,23 @@ const EN_MESSAGES: Messages = {
         ],
         lastLine
       ),
-    copyTooltip: (latest, lastLine) =>
-      appendOptionalLine(
-        [
-          'Copy latest draft',
-          latest
-            ? latest.copiedAgo
-              ? `"${latest.preview}" · Copied ${latest.copiedAgo}`
-              : `"${latest.preview}"`
-            : 'No parked drafts yet',
-          'Click back into your input box, then press ⌘V'
-        ],
+    copyTooltip: (latest, lastLine) => {
+      let secondLine = 'No parked drafts yet'
+      if (latest) {
+        const parts = [`"${latest.preview}"`]
+        if (latest.copiedAgo) {
+          parts.push(`· Copied ${latest.copiedAgo}`)
+        }
+        if (latest.imageCount && latest.imageCount > 0) {
+          parts.push(`· ${latest.imageCount} ${latest.imageCount === 1 ? 'image' : 'images'}`)
+        }
+        secondLine = parts.join(' ')
+      }
+      return appendOptionalLine(
+        ['Copy latest draft', secondLine, 'Click back into your input box, then press ⌘V'],
         lastLine
-      ),
+      )
+    },
     countTooltipWithDrafts: (n, latestPreview, fallback = false, lastLine) =>
       appendOptionalLine(
         [

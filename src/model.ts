@@ -15,11 +15,40 @@ export const RESULT_MS_OK = 3000
 export const RESULT_MS_WARN = 6000
 export const OPEN_MISS_MS = 5000
 export const PANEL_SHOWN_WAIT_MS = 1500
+export const MAX_IMAGES_PER_DRAFT = 4
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const MAX_IMAGES_TOTAL_BYTES = 300 * 1024 * 1024
+export const MAX_THUMB_BYTES = 64 * 1024
+export const IMAGE_CHUNK_BYTES = 1024 * 1024
+export const IMAGE_UPLOAD_TIMEOUT_MS = 60_000
+export const IMAGE_GC_DEBOUNCE_MS = 5_000
+export const IMAGE_GC_GRACE_MS = 10 * 60 * 1000
+export const DRAFTS_BUDGET_BYTES = 240_000
+export const ALLOWED_IMAGE_MIMES = [
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp'
+] as const
+export const IMAGE_ID_REGEX = /^[0-9a-f]{32}$/
+export const SHA256_REGEX = /^[0-9a-f]{64}$/
+
+export type ImageMime = (typeof ALLOWED_IMAGE_MIMES)[number]
+
+export interface DraftImage {
+  id: string
+  mime: ImageMime
+  bytes: number
+  w: number
+  h: number
+  sha256: string
+}
 
 export interface ComposeData {
   v: 1
   text: string
   updatedAt: number
+  images?: DraftImage[]
 }
 
 export interface DraftItem {
@@ -28,6 +57,7 @@ export interface DraftItem {
   parkedAt: number
   updatedAt: number
   copiedAt?: number
+  images?: DraftImage[]
 }
 
 export interface DeletedDraftItem {
@@ -35,6 +65,7 @@ export interface DeletedDraftItem {
   text: string
   parkedAt: number
   deletedAt: number
+  images?: DraftImage[]
 }
 
 export interface DraftsData {
@@ -54,6 +85,7 @@ export interface InboxParkOp {
   id: string
   text: string
   at: number
+  images?: DraftImage[]
 }
 
 export interface InboxCopiedOp {
@@ -77,6 +109,50 @@ export type ParkDecision =
   | { kind: 'duplicate'; existing: DraftItem }
   | { kind: 'park'; text: string }
 
+export type ParkImagesDecision =
+  | { kind: 'duplicate'; existing: DraftItem }
+  | { kind: 'park'; images: DraftImage[] }
+
+export interface ImageAddLimitInput {
+  existingCount: number
+  incomingCount?: number
+  bytes: number
+  currentTotalBytes: number
+}
+
+export type ImageAddLimitResult =
+  | { ok: true }
+  | { ok: false; reason: 'too_big'; bytes: number; maxBytes: number }
+  | {
+      ok: false
+      reason: 'too_many'
+      existingCount: number
+      incomingCount: number
+      maxImages: number
+      extraCount: number
+    }
+  | {
+      ok: false
+      reason: 'full'
+      currentTotalBytes: number
+      bytes: number
+      maxTotalBytes: number
+    }
+
+export type FitDraftsBudgetResult =
+  | { ok: true; drafts: DraftsData; evictedDeleted: DeletedDraftItem[]; bytes: number }
+  | { ok: false; bytes: number }
+
+export interface ReferencedImagesInput {
+  drafts?: DraftsData | null
+  compose?: ComposeData | null
+  inboxOps?: readonly (InboxOp | InboxEntry)[] | null
+}
+
+export type CopyStep =
+  | { kind: 'text'; step: number; total: number }
+  | { kind: 'image'; imageIndex: number; image: DraftImage; step: number; total: number }
+
 export type ParseResult<T> =
   | { status: 'empty'; data: T }
   | { status: 'ok'; data: T }
@@ -97,12 +173,14 @@ export interface DeleteDraftResult {
   drafts: DraftsData
   removed?: DraftItem
   snapshot: DraftsData
+  evictedDeleted: DeletedDraftItem[]
 }
 
 export interface ClearCopiedResult {
   drafts: DraftsData
   clearedCount: number
   snapshot: DraftsData
+  evictedDeleted: DeletedDraftItem[]
 }
 
 export interface RestoreDeletedResult {
@@ -150,6 +228,59 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
+export function isValidImageId(id: unknown): id is string {
+  return typeof id === 'string' && IMAGE_ID_REGEX.test(id)
+}
+
+export function isValidImageMime(mime: unknown): mime is ImageMime {
+  return typeof mime === 'string' && (ALLOWED_IMAGE_MIMES as readonly string[]).includes(mime)
+}
+
+export function isValidSha256(sha256: unknown): sha256 is string {
+  return typeof sha256 === 'string' && SHA256_REGEX.test(sha256)
+}
+
+export function isValidDraftImage(raw: unknown): raw is DraftImage {
+  if (!isPlainRecord(raw)) return false
+  if (!isValidImageId(raw.id)) return false
+  if (!isValidImageMime(raw.mime)) return false
+  if (typeof raw.bytes !== 'number' || !Number.isInteger(raw.bytes) || raw.bytes <= 0) return false
+  if (!isFiniteNumber(raw.w) || raw.w <= 0) return false
+  if (!isFiniteNumber(raw.h) || raw.h <= 0) return false
+  if (!isValidSha256(raw.sha256)) return false
+  return true
+}
+
+function cloneDraftImage(image: DraftImage): DraftImage {
+  return {
+    id: image.id,
+    mime: image.mime,
+    bytes: image.bytes,
+    w: image.w,
+    h: image.h,
+    sha256: image.sha256
+  }
+}
+
+function parseImagesField(
+  rawImages: unknown
+): { valid: true; images?: DraftImage[] } | { valid: false } {
+  if (rawImages === undefined) {
+    return { valid: true }
+  }
+  if (!Array.isArray(rawImages) || rawImages.length > MAX_IMAGES_PER_DRAFT) {
+    return { valid: false }
+  }
+  const parsed: DraftImage[] = []
+  for (const entry of rawImages) {
+    if (!isValidDraftImage(entry)) {
+      return { valid: false }
+    }
+    parsed.push(cloneDraftImage(entry))
+  }
+  return parsed.length > 0 ? { valid: true, images: parsed } : { valid: true }
+}
+
 function cloneDraftItem(item: DraftItem): DraftItem {
   const cloned: DraftItem = {
     id: item.id,
@@ -160,16 +291,23 @@ function cloneDraftItem(item: DraftItem): DraftItem {
   if (item.copiedAt !== undefined) {
     cloned.copiedAt = item.copiedAt
   }
+  if (item.images !== undefined && item.images.length > 0) {
+    cloned.images = item.images.map(cloneDraftImage)
+  }
   return cloned
 }
 
 function cloneDeletedItem(item: DeletedDraftItem): DeletedDraftItem {
-  return {
+  const cloned: DeletedDraftItem = {
     id: item.id,
     text: item.text,
     parkedAt: item.parkedAt,
     deletedAt: item.deletedAt
   }
+  if (item.images !== undefined && item.images.length > 0) {
+    cloned.images = item.images.map(cloneDraftImage)
+  }
+  return cloned
 }
 
 export function createEmptyCompose(updatedAt = 0): ComposeData {
@@ -180,12 +318,20 @@ export function createEmptyCompose(updatedAt = 0): ComposeData {
   }
 }
 
-export function createCompose(text: string, now: number): ComposeData {
-  return {
+export function createCompose(
+  text: string,
+  now: number,
+  images?: readonly DraftImage[]
+): ComposeData {
+  const compose: ComposeData = {
     v: SCHEMA_VERSION,
     text: clampText(text, MAX_DRAFT_LENGTH),
     updatedAt: now
   }
+  if (images !== undefined && images.length > 0) {
+    compose.images = images.slice(0, MAX_IMAGES_PER_DRAFT).map(cloneDraftImage)
+  }
+  return compose
 }
 
 export function createEmptyDrafts(): DraftsData {
@@ -212,6 +358,9 @@ function parseDraftItem(raw: unknown): DraftItem | null {
   if (!isFiniteNumber(raw.updatedAt)) return null
   if (raw.copiedAt !== undefined && !isFiniteNumber(raw.copiedAt)) return null
 
+  const imagesResult = parseImagesField(raw.images)
+  if (!imagesResult.valid) return null
+
   const item: DraftItem = {
     id: raw.id,
     text: raw.text,
@@ -220,6 +369,9 @@ function parseDraftItem(raw: unknown): DraftItem | null {
   }
   if (raw.copiedAt !== undefined) {
     item.copiedAt = raw.copiedAt
+  }
+  if (imagesResult.images !== undefined) {
+    item.images = imagesResult.images
   }
   return item
 }
@@ -231,12 +383,19 @@ function parseDeletedDraftItem(raw: unknown): DeletedDraftItem | null {
   if (!isFiniteNumber(raw.parkedAt)) return null
   if (!isFiniteNumber(raw.deletedAt)) return null
 
-  return {
+  const imagesResult = parseImagesField(raw.images)
+  if (!imagesResult.valid) return null
+
+  const item: DeletedDraftItem = {
     id: raw.id,
     text: raw.text,
     parkedAt: raw.parkedAt,
     deletedAt: raw.deletedAt
   }
+  if (imagesResult.images !== undefined) {
+    item.images = imagesResult.images
+  }
+  return item
 }
 
 /**
@@ -255,12 +414,19 @@ export function parseCompose(raw: unknown): ParseResult<ComposeData> {
     typeof raw.text === 'string' &&
     isFiniteNumber(raw.updatedAt)
   ) {
-    return {
-      status: 'ok',
-      data: {
+    const imagesResult = parseImagesField(raw.images)
+    if (imagesResult.valid) {
+      const data: ComposeData = {
         v: SCHEMA_VERSION,
         text: raw.text,
         updatedAt: raw.updatedAt
+      }
+      if (imagesResult.images !== undefined) {
+        data.images = imagesResult.images
+      }
+      return {
+        status: 'ok',
+        data
       }
     }
   }
@@ -382,14 +548,20 @@ export function parseInboxOp(raw: unknown): InboxOp | null {
   if (!isFiniteNumber(raw.at)) return null
 
   if (raw.op === 'park') {
-    if (!canPark(raw.text)) return null
-    return {
+    const imagesResult = parseImagesField(raw.images)
+    if (!imagesResult.valid) return null
+    if (!canPark(raw.text, imagesResult.images)) return null
+    const op: InboxParkOp = {
       v: SCHEMA_VERSION,
       op: 'park',
       id: raw.id,
       text: raw.text,
       at: raw.at
     }
+    if (imagesResult.images !== undefined) {
+      op.images = imagesResult.images
+    }
+    return op
   }
 
   return {
@@ -440,8 +612,12 @@ function stripTrailingWhitespace(text: string): string {
   return text.replace(/\s+$/, '')
 }
 
-export function canPark(text: string): boolean {
-  return text.trim().length > 0
+export function canPark(text: string, images?: readonly DraftImage[]): boolean {
+  const imageCount = images?.length ?? 0
+  if (imageCount > MAX_IMAGES_PER_DRAFT) {
+    return false
+  }
+  return stripTrailingWhitespace(text).length > 0 || imageCount > 0
 }
 
 /**
@@ -517,14 +693,19 @@ export function parkDraft(
   drafts: DraftsData,
   rawText: string,
   now: number,
-  id?: string
+  id?: string,
+  images?: readonly DraftImage[]
 ): ParkDraftResult {
-  if (!canPark(rawText)) {
+  if (images !== undefined && images.length > MAX_IMAGES_PER_DRAFT) {
+    return { parked: false, drafts }
+  }
+  if (!canPark(rawText, images)) {
     return { parked: false, drafts }
   }
 
   const text = normalizeParkText(rawText)
-  if (text.length === 0) {
+  const hasImages = images !== undefined && images.length > 0
+  if (text.length === 0 && !hasImages) {
     return { parked: false, drafts }
   }
 
@@ -534,6 +715,9 @@ export function parkDraft(
     text,
     parkedAt: now,
     updatedAt: now
+  }
+  if (hasImages) {
+    item.images = images.map(cloneDraftImage)
   }
 
   const nextDrafts: DraftsData = {
@@ -565,13 +749,55 @@ export function editDraft(
     if (idx !== index) {
       return cloneDraftItem(item)
     }
-    // Preserves parkedAt & position; ALWAYS clears copiedAt.
-    return {
+    // Preserves parkedAt, position, and images; ALWAYS clears copiedAt.
+    const updated: DraftItem = {
       id: item.id,
       text: clamped,
       parkedAt: item.parkedAt,
       updatedAt: now
     }
+    if (item.images !== undefined && item.images.length > 0) {
+      updated.images = item.images.map(cloneDraftImage)
+    }
+    return updated
+  })
+
+  return {
+    v: SCHEMA_VERSION,
+    items: nextItems,
+    deleted: drafts.deleted.map(cloneDeletedItem)
+  }
+}
+
+export function editDraftImages(
+  drafts: DraftsData,
+  id: string,
+  images: readonly DraftImage[],
+  now: number
+): DraftsData {
+  if (images.length > MAX_IMAGES_PER_DRAFT) {
+    return drafts
+  }
+  const index = drafts.items.findIndex((item) => item.id === id)
+  if (index === -1) {
+    return drafts
+  }
+
+  const nextItems = drafts.items.map((item, idx) => {
+    if (idx !== index) {
+      return cloneDraftItem(item)
+    }
+    // Preserves parkedAt and position; updates images (omitting when empty); ALWAYS clears copiedAt.
+    const updated: DraftItem = {
+      id: item.id,
+      text: item.text,
+      parkedAt: item.parkedAt,
+      updatedAt: now
+    }
+    if (images.length > 0) {
+      updated.images = images.map(cloneDraftImage)
+    }
+    return updated
   })
 
   return {
@@ -587,7 +813,9 @@ export function finishEditDraft(drafts: DraftsData, id: string): FinishEditResul
     return { drafts, removedEmpty: false }
   }
 
-  if (!canPark(target.text)) {
+  const hasText = stripTrailingWhitespace(target.text).length > 0
+  const hasImages = (target.images?.length ?? 0) > 0
+  if (!hasText && !hasImages) {
     return {
       drafts: {
         v: SCHEMA_VERSION,
@@ -630,7 +858,7 @@ export function deleteDraft(
   const snapshot = cloneDrafts(drafts)
   const index = drafts.items.findIndex((item) => item.id === id)
   if (index === -1) {
-    return { drafts: cloneDrafts(drafts), snapshot }
+    return { drafts: cloneDrafts(drafts), snapshot, evictedDeleted: [] }
   }
 
   const target = drafts.items[index]
@@ -640,14 +868,16 @@ export function deleteDraft(
     parkedAt: target.parkedAt,
     deletedAt: now
   }
+  if (target.images !== undefined && target.images.length > 0) {
+    deletedEntry.images = target.images.map(cloneDraftImage)
+  }
 
   const nextItems = drafts.items
     .filter((_, idx) => idx !== index)
     .map(cloneDraftItem)
-  const nextDeleted = [deletedEntry, ...drafts.deleted.map(cloneDeletedItem)].slice(
-    0,
-    MAX_DELETED_ITEMS
-  )
+  const allDeleted = [deletedEntry, ...drafts.deleted.map(cloneDeletedItem)]
+  const nextDeleted = allDeleted.slice(0, MAX_DELETED_ITEMS)
+  const evictedDeleted = allDeleted.slice(MAX_DELETED_ITEMS)
 
   return {
     drafts: {
@@ -656,7 +886,8 @@ export function deleteDraft(
       deleted: nextDeleted
     },
     removed: cloneDraftItem(target),
-    snapshot
+    snapshot,
+    evictedDeleted
   }
 }
 
@@ -677,21 +908,27 @@ export function clearCopiedDrafts(drafts: DraftsData, now: number): ClearCopiedR
     return {
       drafts: cloneDrafts(drafts),
       clearedCount: 0,
-      snapshot
+      snapshot,
+      evictedDeleted: []
     }
   }
 
-  const newlyDeleted: DeletedDraftItem[] = copied.map((item) => ({
-    id: item.id,
-    text: item.text,
-    parkedAt: item.parkedAt,
-    deletedAt: now
-  }))
+  const newlyDeleted: DeletedDraftItem[] = copied.map((item) => {
+    const entry: DeletedDraftItem = {
+      id: item.id,
+      text: item.text,
+      parkedAt: item.parkedAt,
+      deletedAt: now
+    }
+    if (item.images !== undefined && item.images.length > 0) {
+      entry.images = item.images.map(cloneDraftImage)
+    }
+    return entry
+  })
 
-  const nextDeleted = [...newlyDeleted, ...drafts.deleted.map(cloneDeletedItem)].slice(
-    0,
-    MAX_DELETED_ITEMS
-  )
+  const allDeleted = [...newlyDeleted, ...drafts.deleted.map(cloneDeletedItem)]
+  const nextDeleted = allDeleted.slice(0, MAX_DELETED_ITEMS)
+  const evictedDeleted = allDeleted.slice(MAX_DELETED_ITEMS)
 
   return {
     drafts: {
@@ -700,7 +937,8 @@ export function clearCopiedDrafts(drafts: DraftsData, now: number): ClearCopiedR
       deleted: nextDeleted
     },
     clearedCount: copied.length,
-    snapshot
+    snapshot,
+    evictedDeleted
   }
 }
 
@@ -723,6 +961,9 @@ export function restoreDeleted(
     text: target.text,
     parkedAt: now,
     updatedAt: now
+  }
+  if (target.images !== undefined && target.images.length > 0) {
+    restored.images = target.images.map(cloneDraftImage)
   }
 
   const nextDeleted = drafts.deleted
@@ -822,6 +1063,9 @@ export function applyInbox(drafts: DraftsData, entries: readonly InboxEntry[]): 
         text: op.text,
         parkedAt: op.at,
         updatedAt: op.at
+      }
+      if (op.images !== undefined && op.images.length > 0) {
+        newItem.images = op.images.map(cloneDraftImage)
       }
       let insertIndex = items.findIndex((existing) => existing.parkedAt <= newItem.parkedAt)
       if (insertIndex === -1) {
@@ -941,4 +1185,286 @@ export function getFirstLinePreview(
   const lines = text.split('\n')
   const firstNonEmpty = lines.find((line) => line.trim().length > 0)
   return truncatePreview(firstNonEmpty ?? text, maxGraphemes)
+}
+
+/**
+ * Checks per-image byte limit (10 MB), per-draft image count limit (4),
+ * and total image folder byte limit (300 MB).
+ */
+export function checkImageAddLimits(input: ImageAddLimitInput): ImageAddLimitResult {
+  const incomingCount = input.incomingCount ?? 1
+  if (input.bytes > MAX_IMAGE_BYTES) {
+    return {
+      ok: false,
+      reason: 'too_big',
+      bytes: input.bytes,
+      maxBytes: MAX_IMAGE_BYTES
+    }
+  }
+  if (input.existingCount + incomingCount > MAX_IMAGES_PER_DRAFT) {
+    return {
+      ok: false,
+      reason: 'too_many',
+      existingCount: input.existingCount,
+      incomingCount,
+      maxImages: MAX_IMAGES_PER_DRAFT,
+      extraCount: input.existingCount + incomingCount - MAX_IMAGES_PER_DRAFT
+    }
+  }
+  if (input.currentTotalBytes + input.bytes > MAX_IMAGES_TOTAL_BYTES) {
+    return {
+      ok: false,
+      reason: 'full',
+      currentTotalBytes: input.currentTotalBytes,
+      bytes: input.bytes,
+      maxTotalBytes: MAX_IMAGES_TOTAL_BYTES
+    }
+  }
+  return { ok: true }
+}
+
+export function hasDuplicateImageHash(
+  images: readonly DraftImage[] | undefined,
+  sha256: string
+): boolean {
+  if (!images || images.length === 0) return false
+  return images.some((img) => img.sha256 === sha256)
+}
+
+function sameImageHashMultiset(a: readonly DraftImage[], b: readonly DraftImage[]): boolean {
+  if (a.length !== b.length || a.length === 0) return false
+  const sortedA = a.map((img) => img.sha256).sort()
+  const sortedB = b.map((img) => img.sha256).sort()
+  for (let i = 0; i < sortedA.length; i += 1) {
+    if (sortedA[i] !== sortedB[i]) return false
+  }
+  return true
+}
+
+/**
+ * Evaluates image-only status-bar parking against `view.items` ONLY (never `view.deleted`).
+ * Matches an existing image-only item (`item.text === ''`) whose image `sha256` multiset
+ * equals the incoming images' `sha256` multiset.
+ */
+export function decideParkImages(
+  view: DraftsData,
+  images: readonly DraftImage[]
+): ParkImagesDecision {
+  if (images.length > 0) {
+    const existing = view.items.find(
+      (item) =>
+        item.text === '' &&
+        item.images !== undefined &&
+        sameImageHashMultiset(item.images, images)
+    )
+    if (existing) {
+      return { kind: 'duplicate', existing: cloneDraftItem(existing) }
+    }
+  }
+  return { kind: 'park', images: images.map(cloneDraftImage) }
+}
+
+const utf8Encoder = new TextEncoder()
+
+/**
+ * Measures the serialized UTF-8 byte length of a `DraftsData` payload.
+ */
+export function measureDraftsBytes(drafts: DraftsData): number {
+  return utf8Encoder.encode(JSON.stringify(drafts)).byteLength
+}
+
+/**
+ * Fits `drafts` within `budgetBytes` (default `DRAFTS_BUDGET_BYTES = 240_000`) by
+ * evicting oldest entries from the end of `deleted` without mutating the input.
+ * Returns `{ ok: false, bytes }` if `items` alone already exceeds the budget.
+ */
+export function fitDraftsBudget(
+  drafts: DraftsData,
+  budgetBytes: number = DRAFTS_BUDGET_BYTES
+): FitDraftsBudgetResult {
+  const candidate = cloneDrafts(drafts)
+  let bytes = measureDraftsBytes(candidate)
+  if (bytes <= budgetBytes) {
+    return { ok: true, drafts: candidate, evictedDeleted: [], bytes }
+  }
+
+  const evictedDeleted: DeletedDraftItem[] = []
+  while (bytes > budgetBytes && candidate.deleted.length > 0) {
+    const oldest = candidate.deleted.pop()
+    if (oldest) {
+      evictedDeleted.push(oldest)
+    }
+    bytes = measureDraftsBytes(candidate)
+  }
+
+  if (bytes <= budgetBytes) {
+    return { ok: true, drafts: candidate, evictedDeleted, bytes }
+  }
+
+  return { ok: false, bytes }
+}
+
+/**
+ * Collects every valid `image.id` referenced by `drafts.items`, `drafts.deleted`,
+ * `compose.images`, and unmerged `inboxOps` (`op === 'park'`).
+ */
+export function collectReferencedImageIds(input: ReferencedImagesInput): Set<string> {
+  const ids = new Set<string>()
+  const addImages = (images?: readonly DraftImage[]) => {
+    if (!images) return
+    for (const img of images) {
+      if (isValidImageId(img.id)) {
+        ids.add(img.id)
+      }
+    }
+  }
+
+  if (input.drafts) {
+    for (const item of input.drafts.items) {
+      addImages(item.images)
+    }
+    for (const item of input.drafts.deleted) {
+      addImages(item.images)
+    }
+  }
+  if (input.compose) {
+    addImages(input.compose.images)
+  }
+  if (input.inboxOps) {
+    for (const entry of input.inboxOps) {
+      const op: InboxOp = typeof entry.op === 'string' ? entry : entry.op
+      if (op.op === 'park') {
+        addImages(op.images)
+      }
+    }
+  }
+
+  return ids
+}
+
+/**
+ * Returns deduplicated image IDs from evicted items that are no longer referenced
+ * anywhere in remaining `drafts` (`items` or `deleted`).
+ */
+export function collectOrphanedImageIds(
+  removedItems: readonly Pick<DeletedDraftItem, 'images'>[],
+  drafts: DraftsData
+): string[] {
+  const referenced = collectReferencedImageIds({ drafts })
+  const orphaned: string[] = []
+  const seen = new Set<string>()
+  for (const item of removedItems) {
+    if (!item.images) continue
+    for (const img of item.images) {
+      if (isValidImageId(img.id) && !referenced.has(img.id) && !seen.has(img.id)) {
+        seen.add(img.id)
+        orphaned.push(img.id)
+      }
+    }
+  }
+  return orphaned
+}
+
+/**
+ * Builds the sequential copy plan for a draft: text first (if non-empty),
+ * followed by each attached image in order, with 1-based `step` and `total`.
+ */
+export function getCopySequence(item: Pick<DraftItem, 'text' | 'images'>): CopyStep[] {
+  const images = item.images ?? []
+  const hasText = item.text.length > 0
+  const total = (hasText ? 1 : 0) + images.length
+  if (total === 0) return []
+
+  const steps: CopyStep[] = []
+  let step = 1
+  if (hasText) {
+    steps.push({ kind: 'text', step, total })
+    step += 1
+  }
+  for (let i = 0; i < images.length; i += 1) {
+    steps.push({
+      kind: 'image',
+      imageIndex: i,
+      image: cloneDraftImage(images[i]),
+      step,
+      total
+    })
+    step += 1
+  }
+  return steps
+}
+
+/**
+ * Clamps a 0-based sequential copy index into range, resetting to `0` when out of bounds.
+ */
+export function clampCopyStepIndex(
+  item: Pick<DraftItem, 'text' | 'images'>,
+  currentIndex: number
+): number {
+  const seq = getCopySequence(item)
+  if (seq.length === 0 || !Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= seq.length) {
+    return 0
+  }
+  return currentIndex
+}
+
+/**
+ * Advances a 0-based sequential copy index, wrapping around to `0` after the last step.
+ */
+export function nextCopyStepIndex(
+  item: Pick<DraftItem, 'text' | 'images'>,
+  currentIndex: number
+): number {
+  const seq = getCopySequence(item)
+  if (seq.length === 0 || !Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= seq.length) {
+    return 0
+  }
+  return (currentIndex + 1) % seq.length
+}
+
+/**
+ * Formats a byte size cleanly for UI tooltips and notices.
+ */
+export function formatImageSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`
+  }
+  return `${Math.round(bytes)} B`
+}
+
+/**
+ * Formats a draft preview label with an optional localized image-count suffix.
+ * - Text only: truncated text preview
+ * - Text + images: `<preview> ［图片 N 张］` / `<preview> [N image(s)]`
+ * - Image-only (1): `［图片］` / `[Image]`
+ * - Image-only (N > 1): `［图片 N 张］` / `[N images]`
+ */
+export function getDraftPreviewLabel(
+  item: Pick<DraftItem, 'text' | 'images'>,
+  locale?: string | null,
+  maxGraphemes: number = TOOLTIP_PREVIEW_CHARS
+): string {
+  const isZh = typeof locale === 'string' && locale.trim().toLowerCase().startsWith('zh')
+  const textPreview = truncatePreview(item.text, maxGraphemes)
+  const imageCount = item.images?.length ?? 0
+
+  if (imageCount === 0) {
+    return textPreview
+  }
+
+  if (textPreview.length === 0) {
+    if (imageCount === 1) {
+      return isZh ? '［图片］' : '[Image]'
+    }
+    return isZh ? `［图片 ${imageCount} 张］` : `[${imageCount} images]`
+  }
+
+  const suffix = isZh
+    ? `［图片 ${imageCount} 张］`
+    : `[${imageCount} ${imageCount === 1 ? 'image' : 'images'}]`
+  return `${textPreview} ${suffix}`
 }
