@@ -1,7 +1,17 @@
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import { Buffer as NodeBufferCtor } from 'node:buffer'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodeFsPromises from 'node:fs/promises'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodeOs from 'node:os'
+// @ts-ignore -- Node built-in module; Orca's generated tsconfig does not include @types/node.
+import * as nodePath from 'node:path'
 import { Button, Stack, h, storage } from 'orca'
 import type { JsonValue } from 'orca'
 import {
+  afterEach,
   assert,
+  beforeEach,
   describe,
   hostError,
   mockHost,
@@ -23,24 +33,114 @@ import {
   PBCOPY_TIMEOUT_MS,
   PBPASTE_PATH,
   PBPASTE_TIMEOUT_MS,
-  createWorker,
+  createWorker as createRawWorker,
   resolveOrcaCliPath,
   type ExecFileChild,
   type ExecFileError,
   type ExecFileFn,
-  type ExecFileOptions
+  type ExecFileOptions,
+  type WorkerDeps
 } from './worker'
 import {
+  DRAFTS_BUDGET_BYTES,
+  IMAGE_CHUNK_BYTES,
+  IMAGE_GC_DEBOUNCE_MS,
+  IMAGE_GC_GRACE_MS,
+  IMAGE_UPLOAD_TIMEOUT_MS,
   MAX_CLIPBOARD_BYTES,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_TOTAL_BYTES,
   OPEN_MISS_MS,
   PANEL_SHOWN_WAIT_MS,
   RESULT_MS_OK,
   RESULT_MS_WARN,
   isInboxKey,
+  isValidDraftImage,
   parseInboxOp,
+  type ComposeData,
+  type DraftImage,
   type DraftsData,
   type InboxOp
 } from './model'
+import { computeSha256 } from './image-store'
+
+declare const process: {
+  readonly env: Record<string, string | undefined>
+}
+
+interface NodeBufferLike extends Uint8Array {
+  toString(encoding?: 'base64' | 'utf8' | 'hex'): string
+  subarray(start?: number, end?: number): NodeBufferLike
+}
+
+interface NodeBufferStatic {
+  from(data: string, encoding: 'base64' | 'utf8' | 'hex'): NodeBufferLike
+  from(data: readonly number[]): NodeBufferLike
+  concat(list: readonly Uint8Array[]): NodeBufferLike
+  alloc(size: number, fill?: number): NodeBufferLike
+}
+
+interface NodeFsPromises {
+  mkdtemp(prefix: string): Promise<string>
+  rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+  readdir(path: string): Promise<string[]>
+  readFile(path: string): Promise<NodeBufferLike>
+  writeFile(path: string, data: Uint8Array): Promise<void>
+  unlink(path: string): Promise<void>
+  utimes(path: string, atime: Date | number, mtime: Date | number): Promise<void>
+  truncate(path: string, len: number): Promise<void>
+}
+
+const Buf = NodeBufferCtor as unknown as NodeBufferStatic
+const fs = nodeFsPromises as unknown as NodeFsPromises
+const os = nodeOs as unknown as { tmpdir(): string }
+const path = nodePath as unknown as { join(...parts: string[]): string; basename(p: string): string }
+
+let currentTestImagesDir = ''
+
+beforeEach(async () => {
+  currentTestImagesDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ondeck-worker-test-'))
+})
+
+afterEach(async () => {
+  const dir = currentTestImagesDir
+  currentTestImagesDir = ''
+  if (dir) {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+function createWorker(overrides?: Partial<WorkerDeps>) {
+  return createRawWorker({
+    imagesDir: overrides?.imagesDir ?? currentTestImagesDir,
+    ...overrides
+  })
+}
+
+const ZH_UI_LOCALE: JsonValue = { v: 1, locale: 'zh-CN' }
+
+function makeTestPng(size: number, width = 800, height = 600, fill = 0x2a): NodeBufferLike {
+  const out = Buf.alloc(Math.max(24, size), fill)
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+  for (let i = 0; i < sig.length; i += 1) {
+    out[i] = sig[i]
+  }
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
+  view.setUint32(16, width, false)
+  view.setUint32(20, height, false)
+  return out
+}
+
+function makeFakeDraftImage(id: string, bytes = 2048): DraftImage {
+  return {
+    id,
+    mime: 'image/png',
+    bytes,
+    w: 640,
+    h: 480,
+    sha256: id.repeat(2)
+  }
+}
 
 interface RecordedCall {
   file: string
@@ -523,8 +623,11 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   test('W-05: status bar displays icon-only for empty/corrupt/read-error and "3 on deck" with latest-by-parkedAt 24-char preview', async () => {
     const clock = new FakeClock(new Date(2026, 11, 10, 14, 10, 0).getTime())
 
-    // 1) Empty storage
-    const hostEmpty = mockHost({ capabilities: ['storage:own'] })
+    // 1) Empty storage (with zh-CN uiLocale)
+    const hostEmpty = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const workerEmpty = await mountWorker(
       createWorker({
         execFile: createExecDouble().execFile,
@@ -591,7 +694,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     }
     const hostThree = mockHost({
       capabilities: ['storage:own'],
-      storage: { drafts: toJsonDrafts(draftsData) }
+      storage: { uiLocale: ZH_UI_LOCALE, drafts: toJsonDrafts(draftsData) }
     })
     const workerThree = await mountWorker(
       createWorker({
@@ -631,13 +734,12 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     // 3) Corrupt drafts value -> treated as 0 drafts, NO backup / write from worker
     const hostCorrupt = mockHost({
       capabilities: ['storage:own'],
-      storage: { drafts: { v: 99, bad: true } }
+      storage: { uiLocale: ZH_UI_LOCALE, drafts: { v: 99, bad: true } }
     })
     const workerCorrupt = await mountWorker(
       createWorker({
         execFile: createExecDouble().execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -651,7 +753,10 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       tone: 'neutral',
       tooltip: `On Deck · 还没有停放的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
     })
-    assert.deepEqual(hostCorrupt.data().storage, { drafts: { v: 99, bad: true } })
+    assert.deepEqual(hostCorrupt.data().storage, {
+      uiLocale: ZH_UI_LOCALE,
+      drafts: { v: 99, bad: true }
+    })
     allWorkerAudits.push({
       name: 'W-05:corrupt',
       host: hostCorrupt,
@@ -661,7 +766,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     })
     await workerCorrupt.deactivate()
 
-    // 4) Storage read failure -> treated as 0 drafts, no throw, no writes
+    // 4) Storage read failure -> treated as 0 drafts, fixed 'en' fallback when uiLocale unreadable, no throw, no writes
     const hostErr = mockHost({
       capabilities: ['storage:own'],
       results: {
@@ -674,7 +779,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       createWorker({
         execFile: createExecDouble().execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
+        getEnv: () => ({ LANG: 'zh_CN.UTF-8' }),
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -686,7 +791,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       icon: 'edit',
       text: '',
       tone: 'neutral',
-      tooltip: `On Deck · 还没有停放的草稿\n点击打开 On Deck\n${ZH_GROUP_LINES}`
+      tooltip: `On Deck · No parked drafts yet\nClick to open On Deck\n${EN_GROUP_LINES}`
     })
     allWorkerAudits.push({
       name: 'W-05:read-error',
@@ -699,7 +804,10 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   })
 
   test('W-06: storage.onDidChange updates status bar live when panel writes drafts without restarting worker', async () => {
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: createExecDouble().execFile,
@@ -805,6 +913,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: {
+        uiLocale: ZH_UI_LOCALE,
         drafts: toJsonDrafts({
           v: 1,
           items: [{ id: 'd1', text: '准备测试打开面板', parkedAt: 500, updatedAt: 500 }],
@@ -912,6 +1021,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       const host = mockHost({
         capabilities: ['storage:own'],
         storage: {
+          uiLocale: ZH_UI_LOCALE,
           drafts: toJsonDrafts({
             v: 1,
             items: [{ id: 'd1', text: '退路提示验证', parkedAt: 100, updatedAt: 100 }],
@@ -955,12 +1065,14 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       { kind: 'error', error: { code: 1 } },
       { kind: 'ok' }
     ])
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: double.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -994,7 +1106,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     await worker.deactivate()
   })
 
-  test('W-10: system locale zh-CN vs en-US selects Chinese vs English tooltips while keeping "N on deck" unchanged', async () => {
+  test('W-10: uiLocale zh-CN vs en-US selects Chinese vs English tooltips while missing uiLocale always falls back to fixed en (31 §6)', async () => {
     const twoDrafts = toJsonDrafts({
       v: 1,
       items: [
@@ -1005,19 +1117,25 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     })
 
     const OriginalDateTimeFormat = Intl.DateTimeFormat
-    let fakeIntlLocale = 'zh-CN'
     ;(Intl as unknown as { DateTimeFormat: unknown }).DateTimeFormat = function () {
       return {
-        resolvedOptions: () => ({ locale: fakeIntlLocale })
+        resolvedOptions: () => ({ locale: 'zh-CN' })
       }
     }
 
     try {
-      fakeIntlLocale = 'zh-CN'
+      // 1) uiLocale zh-CN selects Chinese tooltips while keeping "2 on deck"
       const doubleZh = createExecDouble([{ kind: 'error', error: { code: 1 } }])
-      const hostZh = mockHost({ capabilities: ['storage:own'], storage: { drafts: twoDrafts } })
+      const hostZh = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE, drafts: twoDrafts }
+      })
       const workerZh = await mountWorker(
-        createWorker({ execFile: doubleZh.execFile, getExecPath: () => DEFAULT_EXEC_PATH }),
+        createWorker({
+          execFile: doubleZh.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          getEnv: () => ({ LANG: 'en_US.UTF-8' })
+        }),
         { host: hostZh }
       )
       assert.deepEqual(getLatestStatusBarById(hostZh, 'count'), {
@@ -1041,11 +1159,15 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
       })
       await workerZh.deactivate()
 
-      fakeIntlLocale = 'en-US'
+      // 2) Missing uiLocale ALWAYS falls back to fixed 'en' even when Intl & LANG are zh-CN
       const doubleEn = createExecDouble([{ kind: 'error', error: { code: 1 } }])
       const hostEn = mockHost({ capabilities: ['storage:own'], storage: { drafts: twoDrafts } })
       const workerEn = await mountWorker(
-        createWorker({ execFile: doubleEn.execFile, getExecPath: () => DEFAULT_EXEC_PATH }),
+        createWorker({
+          execFile: doubleEn.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          getEnv: () => ({ LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' })
+        }),
         { host: hostEn }
       )
       assert.deepEqual(getLatestStatusBarById(hostEn, 'count'), {
@@ -1061,7 +1183,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         `2 drafts parked\nLatest: Check latest PR diff\nClick the ✎ tab in the right sidebar to open On Deck\n${EN_GROUP_LINES}`
       )
       allWorkerAudits.push({
-        name: 'W-10:en-US',
+        name: 'W-10:en-fallback',
         host: hostEn,
         externalSetKeys: [],
         logs: [...workerEn.logs],
@@ -1071,7 +1193,11 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
 
       const hostEnEmpty = mockHost({ capabilities: ['storage:own'] })
       const workerEnEmpty = await mountWorker(
-        createWorker({ execFile: createExecDouble().execFile, getExecPath: () => DEFAULT_EXEC_PATH }),
+        createWorker({
+          execFile: createExecDouble().execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          getEnv: () => ({ LANG: 'zh_CN.UTF-8' })
+        }),
         { host: hostEnEmpty }
       )
       assert.deepEqual(getLatestStatusBarById(hostEnEmpty, 'count'), {
@@ -1082,7 +1208,7 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
         tooltip: `On Deck · No parked drafts yet\nClick to open On Deck\n${EN_GROUP_LINES}`
       })
       allWorkerAudits.push({
-        name: 'W-10:en-US-empty',
+        name: 'W-10:en-empty',
         host: hostEnEmpty,
         externalSetKeys: [],
         logs: [...workerEnEmpty.logs],
@@ -1097,12 +1223,14 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   test('W-13: unknown command "ondeck.new" is rejected; default export activates cleanly with 3 v0.2 commands', async () => {
     const clock = new FakeClock()
     const double = createExecDouble([{ kind: 'ok' }])
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: double.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -1125,21 +1253,31 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
     })
     await worker.deactivate()
 
-    const defaultHost = mockHost({ capabilities: ['storage:own'] })
-    const defaultMounted = await mountWorker(workerMain, { host: defaultHost })
-    assert.equal(getLatestStatusBarById(defaultHost, 'park').id, 'park')
-    assert.equal(getLatestStatusBarById(defaultHost, 'copy').id, 'copy')
-    assert.equal(getLatestStatusBarById(defaultHost, 'count').id, 'count')
-    assert.equal(getLatestStatusBarById(defaultHost, 'count').text, '')
-    await assert.rejects(() => defaultMounted.command('ondeck.new'))
-    allWorkerAudits.push({
-      name: 'W-13:default-export',
-      host: defaultHost,
-      externalSetKeys: [],
-      logs: [...defaultMounted.logs],
-      refusals: [...defaultMounted.refusals]
-    })
-    await defaultMounted.deactivate()
+    const prevHome = process.env.HOME
+    ;(process.env as Record<string, string | undefined>).HOME = currentTestImagesDir
+    try {
+      const defaultHost = mockHost({ capabilities: ['storage:own'] })
+      const defaultMounted = await mountWorker(workerMain, { host: defaultHost })
+      assert.equal(getLatestStatusBarById(defaultHost, 'park').id, 'park')
+      assert.equal(getLatestStatusBarById(defaultHost, 'copy').id, 'copy')
+      assert.equal(getLatestStatusBarById(defaultHost, 'count').id, 'count')
+      assert.equal(getLatestStatusBarById(defaultHost, 'count').text, '')
+      await assert.rejects(() => defaultMounted.command('ondeck.new'))
+      allWorkerAudits.push({
+        name: 'W-13:default-export',
+        host: defaultHost,
+        externalSetKeys: [],
+        logs: [...defaultMounted.logs],
+        refusals: [...defaultMounted.refusals]
+      })
+      await defaultMounted.deactivate()
+    } finally {
+      if (prevHome === undefined) {
+        delete (process.env as Record<string, string | undefined>).HOME
+      } else {
+        ;(process.env as Record<string, string | undefined>).HOME = prevHome
+      }
+    }
   })
 })
 
@@ -1167,12 +1305,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     )
 
     const clock = new FakeClock()
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: createExecDouble().execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -1221,12 +1361,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
   test('W2-02: parkClipboard runs pbpaste with exact args/env/limits, writes 1 inbox park op, never touches drafts or pbcopy, updates park & count', async () => {
     const clock = new FakeClock(new Date(2026, 11, 10, 14, 2, 0).getTime())
     const double = createExecDouble([{ kind: 'ok', stdout: '中文 😀\n第二行  ' }])
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: double.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         getEnv: () => ({ PATH: '/usr/bin', LANG: 'C', LC_CTYPE: 'POSIX' }),
         now: clock.now,
         setTimeout: clock.setTimeout,
@@ -1302,12 +1444,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     for (const tc of inputs) {
       const clock = new FakeClock(new Date(2026, 11, 10, 14, 5, 0).getTime())
       const double = createExecDouble([{ kind: 'ok', stdout: tc.stdout }])
-      const host = mockHost({ capabilities: ['storage:own'] })
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
       const worker = await mountWorker(
         createWorker({
           execFile: double.execFile,
           getExecPath: () => DEFAULT_EXEC_PATH,
-          getSystemLocale: () => 'zh-CN',
           now: clock.now,
           setTimeout: clock.setTimeout,
           clearTimeout: clock.clearTimeout
@@ -1317,7 +1461,11 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
       await worker.command(COMMAND_PARK_CLIPBOARD)
 
-      assert.deepEqual(host.data().storage, {}, `case ${tc.label} must not write storage`)
+      assert.deepEqual(
+        host.data().storage,
+        { uiLocale: ZH_UI_LOCALE },
+        `case ${tc.label} must not write storage`
+      )
       const parkItem = getLatestStatusBarById(host, 'park')
       assert.equal(parkItem.icon, 'warning')
       assert.equal(parkItem.text, '没有文字')
@@ -1342,12 +1490,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const clock = new FakeClock(new Date(2026, 11, 10, 14, 8, 0).getTime())
     const hugeText = '字'.repeat(12000)
     const double = createExecDouble([{ kind: 'ok', stdout: hugeText }])
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: double.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -1357,7 +1507,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
     await worker.command(COMMAND_PARK_CLIPBOARD)
 
-    assert.deepEqual(host.data().storage, {})
+    assert.deepEqual(host.data().storage, { uiLocale: ZH_UI_LOCALE })
     const parkItem = getLatestStatusBarById(host, 'park')
     assert.equal(parkItem.icon, 'warning')
     assert.equal(parkItem.text, '太长了')
@@ -1397,12 +1547,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         stdout: secretClip
       }
     ])
-    const hostMax = mockHost({ capabilities: ['storage:own'] })
+    const hostMax = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const workerMax = await mountWorker(
       createWorker({
         execFile: doubleMax.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clockMax.now,
         setTimeout: clockMax.setTimeout,
         clearTimeout: clockMax.clearTimeout
@@ -1410,7 +1562,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { host: hostMax }
     )
     await workerMax.command(COMMAND_PARK_CLIPBOARD)
-    assert.deepEqual(hostMax.data().storage, {})
+    assert.deepEqual(hostMax.data().storage, { uiLocale: ZH_UI_LOCALE })
     const parkMax = getLatestStatusBarById(hostMax, 'park')
     assert.equal(parkMax.icon, 'warning')
     assert.equal(parkMax.text, '太长了')
@@ -1446,12 +1598,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     for (const tc of errCases) {
       const clock = new FakeClock(new Date(2026, 11, 10, 14, 10, 0).getTime())
       const double = createExecDouble([{ kind: 'error', error: tc.error, stdout: secretClip }])
-      const host = mockHost({ capabilities: ['storage:own'] })
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
       const worker = await mountWorker(
         createWorker({
           execFile: double.execFile,
           getExecPath: () => DEFAULT_EXEC_PATH,
-          getSystemLocale: () => 'zh-CN',
           now: clock.now,
           setTimeout: clock.setTimeout,
           clearTimeout: clock.clearTimeout
@@ -1460,7 +1614,11 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       )
 
       await worker.command(COMMAND_PARK_CLIPBOARD)
-      assert.deepEqual(host.data().storage, {}, `case ${tc.label} must not write storage`)
+      assert.deepEqual(
+        host.data().storage,
+        { uiLocale: ZH_UI_LOCALE },
+        `case ${tc.label} must not write storage`
+      )
       const parkItem = getLatestStatusBarById(host, 'park')
       assert.equal(parkItem.icon, 'warning')
       assert.equal(parkItem.text, '停放失败')
@@ -1506,13 +1664,12 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const double1 = createExecDouble([{ kind: 'ok', stdout: '已经在列表里的草稿   \n' }])
     const host1 = mockHost({
       capabilities: ['storage:own'],
-      storage: { drafts: toJsonDrafts(initialDrafts) }
+      storage: { uiLocale: ZH_UI_LOCALE, drafts: toJsonDrafts(initialDrafts) }
     })
     const worker1 = await mountWorker(
       createWorker({
         execFile: double1.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock1.now,
         setTimeout: clock1.setTimeout,
         clearTimeout: clock1.clearTimeout
@@ -1521,7 +1678,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     )
 
     await worker1.command(COMMAND_PARK_CLIPBOARD)
-    assert.deepEqual(host1.data().storage, { drafts: toJsonDrafts(initialDrafts) })
+    assert.deepEqual(host1.data().storage, {
+      uiLocale: ZH_UI_LOCALE,
+      drafts: toJsonDrafts(initialDrafts)
+    })
     const park1 = getLatestStatusBarById(host1, 'park')
     assert.equal(park1.icon, 'check')
     assert.equal(park1.text, '已停放过')
@@ -1552,7 +1712,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const double2 = createExecDouble([{ kind: 'ok', stdout: '还没合并的草稿' }])
     const host2 = mockHost({
       capabilities: ['storage:own'],
-      storage: { [`inbox.${unmergedPark.at}-${unmergedPark.id}`]: toJsonInbox(unmergedPark) }
+      storage: {
+        uiLocale: ZH_UI_LOCALE,
+        [`inbox.${unmergedPark.at}-${unmergedPark.id}`]: toJsonInbox(unmergedPark)
+      }
     })
     const worker2 = await mountWorker(
       createWorker({
@@ -1591,7 +1754,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { kind: 'deferred', resolveWith: { stdout: '快速连点同一段文字' } },
       { kind: 'ok', stdout: '快速连点同一段文字' }
     ])
-    const host3 = mockHost({ capabilities: ['storage:own'] })
+    const host3 = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker3 = await mountWorker(
       createWorker({
         execFile: double3.execFile,
@@ -1638,7 +1804,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const secretText = '重试停放草稿_SECRET_RETRY'
     allSensitiveStrings.push(secretText)
     let failFirstSet = true
-    const backing = new Map<string, JsonValue>()
+    const backing = new Map<string, JsonValue>([['uiLocale', ZH_UI_LOCALE]])
 
     const double = createExecDouble([
       { kind: 'ok', stdout: secretText },
@@ -1667,7 +1833,6 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       createWorker({
         execFile: double.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -1677,7 +1842,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
     // 1st click -> storage.set fails
     await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(backing.size, 0)
+    assert.deepEqual([...backing.keys()], ['uiLocale'])
     const failedPark = getLatestStatusBarById(host, 'park')
     assert.equal(failedPark.icon, 'warning')
     assert.equal(failedPark.text, '停放失败')
@@ -1690,8 +1855,9 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
     // 2nd click -> succeeds, exactly 1 park key
     await worker.command(COMMAND_PARK_CLIPBOARD)
-    assert.equal(backing.size, 1)
-    const [storedKey] = [...backing.keys()]
+    const inboxKeysAfter = [...backing.keys()].filter(isInboxKey)
+    assert.equal(inboxKeysAfter.length, 1)
+    const [storedKey] = inboxKeysAfter
     assert.equal(isInboxKey(storedKey), true)
     const parsed = parseInboxOp(backing.get(storedKey))
     assert.ok(parsed && parsed.op === 'park' && parsed.text === secretText)
@@ -1734,6 +1900,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: {
+        uiLocale: ZH_UI_LOCALE,
         drafts: toJsonDrafts(existingDrafts),
         [unmergedParkKey]: toJsonInbox(latestUnmerged),
         'inbox.corrupt-entry': { v: 99, op: 'bad' }
@@ -1810,6 +1977,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: {
+        uiLocale: ZH_UI_LOCALE,
         drafts: toJsonDrafts({
           v: 1,
           items: [],
@@ -1869,13 +2037,19 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }> = [
       {
         label: 'pbcopy-exit-1',
-        host: mockHost({ capabilities: ['storage:own'], storage: { drafts: validDrafts } }),
+        host: mockHost({
+          capabilities: ['storage:own'],
+          storage: { uiLocale: ZH_UI_LOCALE, drafts: validDrafts }
+        }),
         double: createExecDouble([{ kind: 'error', error: { code: 1 } }]),
         expectPbcopyCalls: 1
       },
       {
         label: 'pbcopy-timeout',
-        host: mockHost({ capabilities: ['storage:own'], storage: { drafts: validDrafts } }),
+        host: mockHost({
+          capabilities: ['storage:own'],
+          storage: { uiLocale: ZH_UI_LOCALE, drafts: validDrafts }
+        }),
         double: createExecDouble([
           { kind: 'error', error: { killed: true, signal: 'SIGTERM', code: null } }
         ]),
@@ -1886,7 +2060,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         host: mockHost({
           capabilities: ['storage:own'],
           results: {
-            'storage.get': () => {
+            'storage.get': (params: unknown) => {
+              if ((params as { key?: string })?.key === 'uiLocale') {
+                return { value: ZH_UI_LOCALE }
+              }
               throw hostError('unavailable', 'read fail')
             }
           }
@@ -1898,7 +2075,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         label: 'drafts-corrupt',
         host: mockHost({
           capabilities: ['storage:own'],
-          storage: { drafts: { v: 99, broken: true } }
+          storage: { uiLocale: ZH_UI_LOCALE, drafts: { v: 99, broken: true } }
         }),
         double: createExecDouble([{ kind: 'ok' }]),
         expectPbcopyCalls: 0
@@ -1907,7 +2084,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         label: 'drafts-stored-null',
         host: mockHost({
           capabilities: ['storage:own'],
-          storage: { drafts: null }
+          storage: { uiLocale: ZH_UI_LOCALE, drafts: null }
         }),
         double: createExecDouble([{ kind: 'ok' }]),
         expectPbcopyCalls: 0
@@ -1951,14 +2128,29 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
     // Also verify parkClipboard writes nothing on corrupt / stored-null / read-error drafts
     for (const bad of [
-      { label: 'corrupt', host: mockHost({ capabilities: ['storage:own'], storage: { drafts: { v: 9 } } }) },
-      { label: 'null', host: mockHost({ capabilities: ['storage:own'], storage: { drafts: null } }) },
+      {
+        label: 'corrupt',
+        host: mockHost({
+          capabilities: ['storage:own'],
+          storage: { uiLocale: ZH_UI_LOCALE, drafts: { v: 9 } }
+        })
+      },
+      {
+        label: 'null',
+        host: mockHost({
+          capabilities: ['storage:own'],
+          storage: { uiLocale: ZH_UI_LOCALE, drafts: null }
+        })
+      },
       {
         label: 'read-error',
         host: mockHost({
           capabilities: ['storage:own'],
           results: {
-            'storage.get': () => {
+            'storage.get': (params: unknown) => {
+              if ((params as { key?: string })?.key === 'uiLocale') {
+                return { value: ZH_UI_LOCALE }
+              }
               throw hostError('unavailable', 'read fail')
             }
           }
@@ -2007,7 +2199,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const double = createExecDouble([{ kind: 'ok' }])
     const host = mockHost({
       capabilities: ['storage:own'],
-      storage: { drafts: toJsonDrafts(draftsData) },
+      storage: { uiLocale: ZH_UI_LOCALE, drafts: toJsonDrafts(draftsData) },
       results: {
         'storage.set': () => {
           throw hostError('unavailable', 'write failed')
@@ -2063,12 +2255,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { kind: 'error', error: { code: 1 } }, // park danger failed (6s)
       { kind: 'ok' } // ondeck.open CLI ok -> no shown -> 1.5s -> 5s yellow
     ])
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: double.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -2144,12 +2338,14 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       { kind: 'ok' }, // t=2000 copyLatest
       { kind: 'ok', stdout: '第三段剪贴板文字' } // t=2500 park 3 while copy is green
     ])
-    const host = mockHost({ capabilities: ['storage:own'] })
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { uiLocale: ZH_UI_LOCALE }
+    })
     const worker = await mountWorker(
       createWorker({
         execFile: double.execFile,
         getExecPath: () => DEFAULT_EXEC_PATH,
-        getSystemLocale: () => 'zh-CN',
         now: clock.now,
         setTimeout: clock.setTimeout,
         clearTimeout: clock.clearTimeout
@@ -2220,7 +2416,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     {
       const clock = new FakeClock(new Date(2026, 11, 10, 14, 45, 0).getTime())
       const double = createExecDouble([{ kind: 'ok' }])
-      const host = mockHost({ capabilities: ['storage:own'] })
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
       const worker = await mountWorker(
         createWorker({
           execFile: double.execFile,
@@ -2263,7 +2462,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     {
       const clock = new FakeClock(new Date(2026, 11, 10, 14, 46, 0).getTime())
       const double = createExecDouble([{ kind: 'ok' }])
-      const host = mockHost({ capabilities: ['storage:own'] })
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
       const worker = await mountWorker(
         createWorker({
           execFile: double.execFile,
@@ -2315,7 +2517,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     {
       const clock = new FakeClock(new Date(2026, 11, 10, 14, 47, 0).getTime())
       const double = createExecDouble([{ kind: 'ok' }])
-      const host = mockHost({ capabilities: ['storage:own'] })
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
       const worker = await mountWorker(
         createWorker({
           execFile: double.execFile,
@@ -2352,7 +2557,10 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     {
       const clock = new FakeClock(new Date(2026, 11, 10, 14, 48, 0).getTime())
       const double = createExecDouble([{ kind: 'error', error: { code: 1 } }])
-      const host = mockHost({ capabilities: ['storage:own'] })
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE }
+      })
       const worker = await mountWorker(
         createWorker({
           execFile: double.execFile,
@@ -2440,44 +2648,67 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     await worker.deactivate()
   })
 
-  test('W2-18: missing or corrupt uiLocale ({v:9}, "x", null) falls back to system locale without throwing or writing', async () => {
-    const cases: Array<{ label: string; storage?: Record<string, JsonValue> }> = [
-      { label: 'missing', storage: undefined },
-      { label: 'unknown-version', storage: { uiLocale: { v: 9, locale: 'en' } } },
-      { label: 'string-corrupt', storage: { uiLocale: 'x' } },
-      { label: 'null-corrupt', storage: { uiLocale: null } }
+  test('W2-18: missing, corrupt, or unreadable uiLocale ALWAYS falls back to fixed en regardless of LANG/Intl without throwing or writing', async () => {
+    const cases: Array<{ label: string; host: MockHost }> = [
+      { label: 'missing', host: mockHost({ capabilities: ['storage:own'] }) },
+      {
+        label: 'unknown-version',
+        host: mockHost({ capabilities: ['storage:own'], storage: { uiLocale: { v: 9, locale: 'zh-CN' } } })
+      },
+      {
+        label: 'string-corrupt',
+        host: mockHost({ capabilities: ['storage:own'], storage: { uiLocale: 'x' } })
+      },
+      {
+        label: 'null-corrupt',
+        host: mockHost({ capabilities: ['storage:own'], storage: { uiLocale: null } })
+      },
+      {
+        label: 'read-error',
+        host: mockHost({
+          capabilities: ['storage:own'],
+          results: {
+            'storage.get': (params: unknown) => {
+              if ((params as { key?: string })?.key === 'uiLocale') {
+                throw hostError('unavailable', 'uiLocale read error')
+              }
+              return { value: null }
+            }
+          }
+        })
+      }
     ]
 
     const OriginalDateTimeFormat = Intl.DateTimeFormat
     ;(Intl as unknown as { DateTimeFormat: unknown }).DateTimeFormat = function () {
       return {
-        resolvedOptions: () => ({ locale: 'en-US' })
+        resolvedOptions: () => ({ locale: 'zh-CN' })
       }
     }
 
     try {
       for (const tc of cases) {
-        const host = mockHost({ capabilities: ['storage:own'], storage: tc.storage })
         const worker = await mountWorker(
           createWorker({
             execFile: createExecDouble().execFile,
-            getExecPath: () => DEFAULT_EXEC_PATH
+            getExecPath: () => DEFAULT_EXEC_PATH,
+            getEnv: () => ({ LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' })
           }),
-          { host }
+          { host: tc.host }
         )
 
-        assert.equal(getLatestStatusBarById(host, 'park').text, 'Park clipboard', `case=${tc.label}`)
-        assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest', `case=${tc.label}`)
+        assert.equal(getLatestStatusBarById(tc.host, 'park').text, 'Park clipboard', `case=${tc.label}`)
+        assert.equal(getLatestStatusBarById(tc.host, 'copy').text, 'Copy latest', `case=${tc.label}`)
         assert.equal(
-          getLatestStatusBarById(host, 'count').tooltip?.includes('Click to open On Deck'),
+          getLatestStatusBarById(tc.host, 'count').tooltip?.includes('Click to open On Deck'),
           true,
           `case=${tc.label}`
         )
-        assert.equal(host.callsOf('storage.set').length, 0, `case=${tc.label} must not write`)
+        assert.equal(tc.host.callsOf('storage.set').length, 0, `case=${tc.label} must not write`)
 
         allWorkerAudits.push({
           name: `W2-18:${tc.label}`,
-          host,
+          host: tc.host,
           externalSetKeys: [],
           logs: [...worker.logs],
           refusals: [...worker.refusals]
@@ -2574,6 +2805,836 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     })
     await panel.unmount()
     await worker.deactivate()
+  })
+
+  test('W3-07: worker imageWrite handles 3-chunk 2.5 MB PNG, rejects PDF/10MB+1/300MB full, expires at 60s, and never logs paths or bytes', async () => {
+    const clock = new FakeClock(new Date(2026, 11, 10, 15, 0, 0).getTime())
+    const host = mockHost({ capabilities: ['storage:own'] })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: createExecDouble().execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    allSensitiveStrings.push(currentTestImagesDir)
+
+    // 1) 3-chunk 2.5 MB PNG upload
+    const totalBytes = Math.floor(2.5 * 1024 * 1024)
+    const png = makeTestPng(totalBytes, 1280, 720, 0x41)
+    png[IMAGE_CHUNK_BYTES] = 0x99
+    png[IMAGE_CHUNK_BYTES * 2] = 0x77
+    const expectedSha = computeSha256(png)
+
+    assert.deepEqual(
+      await worker.request('imageWrite', {
+        uploadId: 'w3-07-png',
+        seq: 0,
+        dataB64: png.subarray(0, IMAGE_CHUNK_BYTES).toString('base64'),
+        last: false,
+        mime: 'image/png',
+        w: 1280,
+        h: 720
+      }),
+      { ok: true }
+    )
+    assert.deepEqual(
+      await worker.request('imageWrite', {
+        uploadId: 'w3-07-png',
+        seq: 1,
+        dataB64: png.subarray(IMAGE_CHUNK_BYTES, IMAGE_CHUNK_BYTES * 2).toString('base64'),
+        last: false
+      }),
+      { ok: true }
+    )
+    const finalRes = await worker.request('imageWrite', {
+      uploadId: 'w3-07-png',
+      seq: 2,
+      dataB64: png.subarray(IMAGE_CHUNK_BYTES * 2).toString('base64'),
+      last: true
+    })
+    assert.equal(finalRes.ok, true)
+    if (!finalRes.ok || !finalRes.image) assert.fail('expected image metadata')
+    assert.equal(isValidDraftImage(finalRes.image), true)
+    assert.equal(finalRes.image.mime, 'image/png')
+    assert.equal(finalRes.image.bytes, totalBytes)
+    assert.equal(finalRes.image.w, 1280)
+    assert.equal(finalRes.image.h, 720)
+    assert.equal(finalRes.image.sha256, expectedSha)
+    const storedBytes = await fs.readFile(path.join(currentTestImagesDir, `${finalRes.image.id}.png`))
+    assert.equal(computeSha256(storedBytes), expectedSha)
+
+    // 2) Bad magic (PDF) -> bad_image
+    const pdfRes = await worker.request('imageWrite', {
+      uploadId: 'w3-07-pdf',
+      seq: 0,
+      dataB64: Buf.from('%PDF-1.7\n1 0 obj', 'utf8').toString('base64'),
+      last: true,
+      mime: 'image/png',
+      w: 100,
+      h: 100
+    })
+    assert.deepEqual(pdfRes, { ok: false, reason: 'bad_image' })
+
+    // 3) 10 MB + 1 -> too_big
+    const overRes = await worker.request('imageWrite', {
+      uploadId: 'w3-07-big',
+      seq: 0,
+      dataB64: makeTestPng(MAX_IMAGE_BYTES + 1).toString('base64'),
+      last: true,
+      w: 100,
+      h: 100
+    })
+    assert.deepEqual(overRes, { ok: false, reason: 'too_big', bytes: MAX_IMAGE_BYTES + 1 })
+
+    // 4) 60s timeout discards partial upload with zero leftover files
+    assert.deepEqual(
+      await worker.request('imageWrite', {
+        uploadId: 'w3-07-timeout',
+        seq: 0,
+        dataB64: makeTestPng(1024).toString('base64'),
+        last: false,
+        w: 64,
+        h: 64
+      }),
+      { ok: true }
+    )
+    await clock.advance(IMAGE_UPLOAD_TIMEOUT_MS)
+    assert.deepEqual(
+      await worker.request('imageWrite', {
+        uploadId: 'w3-07-timeout',
+        seq: 1,
+        dataB64: Buf.alloc(16, 1).toString('base64'),
+        last: true
+      }),
+      { ok: false, reason: 'invalid_upload' }
+    )
+
+    // 5) Folder 299 MB + 2 MB -> full
+    const fillerPath = path.join(currentTestImagesDir, 'ffffffffffffffffffffffffffffffff.png')
+    await fs.writeFile(fillerPath, Buf.alloc(0))
+    await fs.truncate(fillerPath, MAX_IMAGES_TOTAL_BYTES - 1024 * 1024)
+    const fullRes = await worker.request('imageWrite', {
+      uploadId: 'w3-07-full',
+      seq: 0,
+      dataB64: makeTestPng(2 * 1024 * 1024).toString('base64'),
+      last: true,
+      w: 800,
+      h: 600
+    })
+    assert.deepEqual(fullRes, { ok: false, reason: 'full', bytes: 2 * 1024 * 1024 })
+
+    allWorkerAudits.push({
+      name: 'W3-07',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+    assert.equal(clock.pendingCount(), 0)
+  })
+
+  test('W3-08: GC runs once on activate, debounces 3 rapid drafts/compose/inbox changes to 1 run at 5s, respects 10-min grace & all 4 ref sources, and survives unlink errors', async () => {
+    const baseNow = new Date(2026, 11, 10, 15, 10, 0).getTime()
+    const clock = new FakeClock(baseNow)
+
+    const idDraft = '11111111111111111111111111111111'
+    const idDeleted = '22222222222222222222222222222222'
+    const idCompose = '33333333333333333333333333333333'
+    const idInbox = '44444444444444444444444444444444'
+    const idStaleUnref = '55555555555555555555555555555555'
+    const idFreshUnref = '66666666666666666666666666666666'
+    const idFailOnce = '77777777777777777777777777777777'
+
+    const elevenMinAgo = new Date(baseNow - 11 * 60 * 1000)
+    const fiveMinAgo = new Date(baseNow - 5 * 60 * 1000)
+
+    const writeAged = async (name: string, mtime: Date) => {
+      const p = path.join(currentTestImagesDir, name)
+      await fs.writeFile(p, makeTestPng(64))
+      await fs.utimes(p, mtime, mtime)
+    }
+
+    await writeAged(`${idDraft}.png`, elevenMinAgo)
+    await writeAged(`${idDeleted}.png`, elevenMinAgo)
+    await writeAged(`${idCompose}.png`, elevenMinAgo)
+    await writeAged(`${idInbox}.png`, elevenMinAgo)
+    await writeAged(`${idStaleUnref}.png`, elevenMinAgo)
+    await writeAged(`${idStaleUnref}.thumb.jpg`, elevenMinAgo)
+    await writeAged(`${idStaleUnref}.png.tmp`, elevenMinAgo)
+    await writeAged(`${idFreshUnref}.png`, fiveMinAgo)
+    await writeAged(`${idFailOnce}.png`, elevenMinAgo)
+
+    const draftsData: DraftsData = {
+      v: 1,
+      items: [
+        {
+          id: 'd1',
+          text: 'has draft image',
+          parkedAt: baseNow - 20_000,
+          updatedAt: baseNow - 20_000,
+          images: [makeFakeDraftImage(idDraft)]
+        }
+      ],
+      deleted: [
+        {
+          id: 'd-del',
+          text: 'has deleted image',
+          parkedAt: baseNow - 30_000,
+          deletedAt: baseNow - 10_000,
+          images: [makeFakeDraftImage(idDeleted)]
+        }
+      ]
+    }
+    const composeData: ComposeData = {
+      v: 1,
+      text: 'composing',
+      updatedAt: baseNow - 5_000,
+      images: [makeFakeDraftImage(idCompose)]
+    }
+    const inboxParkOp: InboxOp = {
+      v: 1,
+      op: 'park',
+      id: 'w-img-1',
+      text: '',
+      at: baseNow - 2_000,
+      images: [makeFakeDraftImage(idInbox)]
+    }
+
+    let gcReaddirCount = 0
+    let failFirstUnlink = true
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        drafts: toJsonDrafts(draftsData),
+        compose: composeData as unknown as JsonValue,
+        [`inbox.${inboxParkOp.at}-${inboxParkOp.id}`]: toJsonInbox(inboxParkOp)
+      }
+    })
+
+    const worker = await mountWorker(
+      createWorker({
+        execFile: createExecDouble().execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        imageStoreFsOps: {
+          readdir: async (dir) => {
+            gcReaddirCount += 1
+            return fs.readdir(dir)
+          },
+          unlink: async (filePath) => {
+            if (failFirstUnlink && path.basename(filePath) === `${idFailOnce}.png`) {
+              failFirstUnlink = false
+              const err = new Error('EACCES') as Error & { code: string }
+              err.code = 'EACCES'
+              throw err
+            }
+            await fs.unlink(filePath)
+          }
+        }
+      }),
+      { host }
+    )
+
+    // 1) Startup GC ran exactly once: deleted idStaleUnref.* (3 files), kept all 4 ref sources + fresh + failed-unlink
+    assert.equal(gcReaddirCount, 1)
+    assert.deepEqual(
+      (await fs.readdir(currentTestImagesDir)).sort(),
+      [
+        `${idDraft}.png`,
+        `${idDeleted}.png`,
+        `${idCompose}.png`,
+        `${idInbox}.png`,
+        `${idFreshUnref}.png`,
+        `${idFailOnce}.png`
+      ].sort()
+    )
+
+    // 2) Rapidly change drafts 3 times (dropping idDraft and idDeleted) -> debounced into ONE GC pass at 5,000ms
+    const emptyDrafts: DraftsData = { v: 1, items: [], deleted: [] }
+    const writerPanel = () =>
+      h(
+        Stack,
+        null,
+        h(
+          Button,
+          {
+            onPress: async () => {
+              await storage.set('drafts', toJsonDrafts(draftsData))
+              await storage.set('drafts', toJsonDrafts({ ...draftsData, deleted: [] }))
+              await storage.set('drafts', toJsonDrafts(emptyDrafts))
+            }
+          },
+          'burst-3'
+        ),
+        h(
+          Button,
+          {
+            onPress: () => storage.set('compose', { v: 1, text: '', updatedAt: baseNow })
+          },
+          'clear-compose'
+        )
+      )
+    const panel = await mount(writerPanel, { host })
+    await panel.press({ type: 'Button', text: 'burst-3' })
+
+    // At 4.999s -> debounced GC has NOT run yet!
+    await clock.advance(IMAGE_GC_DEBOUNCE_MS - 1)
+    assert.equal(gcReaddirCount, 1)
+
+    // At 5.000s -> runs ONCE (gcReaddirCount goes 1 -> 2), deletes idDraft, idDeleted, AND retries idFailOnce!
+    await clock.advance(1)
+    for (let i = 0; i < 40; i += 1) {
+      const entries = (await fs.readdir(currentTestImagesDir)).sort()
+      if (entries.length === 3) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 5))
+    }
+    assert.equal(gcReaddirCount, 2)
+    assert.deepEqual(
+      (await fs.readdir(currentTestImagesDir)).sort(),
+      [`${idCompose}.png`, `${idInbox}.png`, `${idFreshUnref}.png`].sort()
+    )
+
+    // 3) Advance past 10-min grace for idFreshUnref and clear compose -> triggers debounced GC
+    await clock.advance(IMAGE_GC_GRACE_MS)
+    await panel.press({ type: 'Button', text: 'clear-compose' })
+    await clock.advance(IMAGE_GC_DEBOUNCE_MS)
+    for (let i = 0; i < 40; i += 1) {
+      const entries = (await fs.readdir(currentTestImagesDir)).sort()
+      if (entries.length === 1) break
+      await new Promise<void>((resolve) => setTimeout(resolve, 5))
+    }
+    assert.equal(gcReaddirCount, 3)
+    assert.deepEqual((await fs.readdir(currentTestImagesDir)).sort(), [`${idInbox}.png`])
+
+    allWorkerAudits.push({
+      name: 'W3-08',
+      host,
+      externalSetKeys: ['drafts', 'drafts', 'drafts', 'compose'],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals, ...panel.refusals]
+    })
+    await panel.unmount()
+    await worker.deactivate()
+    assert.equal(clock.pendingCount(), 0)
+  })
+
+  test('W3-08b: corrupt drafts aborts startup GC safely without deleting existing images', async () => {
+    const baseNow = new Date(2026, 11, 10, 15, 20, 0).getTime()
+    const clock = new FakeClock(baseNow)
+    const oldId = '88888888888888888888888888888888'
+    const oldPath = path.join(currentTestImagesDir, `${oldId}.png`)
+    await fs.writeFile(oldPath, makeTestPng(64))
+    const oldTime = new Date(baseNow - 20 * 60 * 1000)
+    await fs.utimes(oldPath, oldTime, oldTime)
+
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: { drafts: { v: 99, corrupted: true } }
+    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: createExecDouble().execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    // File must remain untouched because drafts is corrupt!
+    assert.deepEqual(await fs.readdir(currentTestImagesDir), [`${oldId}.png`])
+    allWorkerAudits.push({
+      name: 'W3-08:corrupt-abort',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+  })
+
+  test('W3-09 & W3-10: count & copy tooltips show localized image suffixes for text+images & image-only drafts (incl. unmerged inbox), copyLatest reports remaining images, and imageCopy stub rejects safely', async () => {
+    const baseNow = new Date(2026, 11, 10, 15, 30, 0).getTime()
+    const img1 = makeFakeDraftImage('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    const img2 = makeFakeDraftImage('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+
+    // 1) zh-CN: latest draft has text + 2 images in unmerged inbox park op
+    {
+      const clock = new FakeClock(baseNow)
+      const unmergedWithImages: InboxOp = {
+        v: 1,
+        op: 'park',
+        id: 'w-img-zh',
+        text: '检查部署日志',
+        at: baseNow - 60_000,
+        images: [img1, img2]
+      }
+      const double = createExecDouble([{ kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: ZH_UI_LOCALE,
+          [`inbox.${unmergedWithImages.at}-${unmergedWithImages.id}`]: toJsonInbox(unmergedWithImages)
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      const countItem = getLatestStatusBarById(host, 'count')
+      assert.equal(countItem.text, '1 on deck')
+      assert.equal(countItem.tooltip?.includes('最新：检查部署日志 ［图片 2 张］'), true)
+
+      const copyItem = getLatestStatusBarById(host, 'copy')
+      assert.equal(copyItem.tooltip?.includes('「检查部署日志」 · 图片 2 张'), true)
+
+      // copyLatest copies text and notes remaining 2 images in Last line
+      await worker.command(COMMAND_COPY_LATEST)
+      assert.equal(double.calls.length, 1)
+      assert.equal(double.calls[0].stdinText, '检查部署日志')
+      assert.equal(
+        getLatestStatusBarById(host, 'copy').tooltip?.split('\n').at(-1),
+        '上次 15:30：已复制「检查部署日志」。这条还有 2 张图片，到面板里复制'
+      )
+
+      // W2 imageCopy stub validates id & returns copy_failed for valid id
+      assert.deepEqual(await worker.request('imageCopy', { id: '../x' }), {
+        ok: false,
+        reason: 'invalid_id'
+      })
+      assert.deepEqual(await worker.request('imageCopy', { id: img1.id }), {
+        ok: false,
+        reason: 'copy_failed'
+      })
+
+      allWorkerAudits.push({
+        name: 'W3-09-10:zh-text-and-images',
+        host,
+        externalSetKeys: [],
+        allowWorkerCopyWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 2) zh-CN: image-only draft (1 image) -> count tooltip "最新：［图片］", copyLatest shows copyImageFailed without calling pbcopy
+    {
+      const clock = new FakeClock(baseNow)
+      const double = createExecDouble([{ kind: 'ok' }])
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: ZH_UI_LOCALE,
+          drafts: toJsonDrafts({
+            v: 1,
+            items: [
+              {
+                id: 'd-img-only',
+                text: '',
+                parkedAt: baseNow - 30_000,
+                updatedAt: baseNow - 30_000,
+                images: [img1]
+              }
+            ],
+            deleted: []
+          })
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('最新：［图片］'), true)
+      assert.equal(getLatestStatusBarById(host, 'copy').tooltip?.includes('· 图片 1 张'), true)
+
+      await worker.command(COMMAND_COPY_LATEST)
+      assert.equal(double.calls.length, 0)
+      assert.equal(getLatestStatusBarById(host, 'copy').text, '复制失败')
+      assert.equal(getLatestStatusBarById(host, 'copy').tone, 'danger')
+      assert.equal(
+        getLatestStatusBarById(host, 'copy').tooltip?.includes('另存为文件'),
+        true
+      )
+
+      allWorkerAudits.push({
+        name: 'W3-10:zh-image-only',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 3) en: text+2 images & 1-image-only tooltips
+    {
+      const clock = new FakeClock(baseNow)
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: { v: 1, locale: 'en' },
+          drafts: toJsonDrafts({
+            v: 1,
+            items: [
+              {
+                id: 'd-en-img',
+                text: 'Check logs',
+                parkedAt: baseNow - 10_000,
+                updatedAt: baseNow - 10_000,
+                images: [img1, img2]
+              }
+            ],
+            deleted: []
+          })
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: createExecDouble().execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      assert.equal(
+        getLatestStatusBarById(host, 'count').tooltip?.includes('Latest: Check logs [2 images]'),
+        true
+      )
+      assert.equal(
+        getLatestStatusBarById(host, 'copy').tooltip?.includes('"Check logs" · 2 images'),
+        true
+      )
+
+      allWorkerAudits.push({
+        name: 'W3-10:en-text-and-images',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+  })
+
+  test('W3-12: uiLocale=en and missing uiLocale with LANG=zh_CN.UTF-8 both render English; uiLocale=zh-CN with LANG=en_US renders Chinese', async () => {
+    const scenarios = [
+      {
+        label: 'uiLocale-en',
+        storage: { uiLocale: { v: 1, locale: 'en' } as JsonValue },
+        env: { LANG: 'zh_CN.UTF-8' },
+        expectedPark: 'Park clipboard'
+      },
+      {
+        label: 'missing-uiLocale-zh-env',
+        storage: undefined,
+        env: { LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' },
+        expectedPark: 'Park clipboard'
+      },
+      {
+        label: 'uiLocale-zh-en-env',
+        storage: { uiLocale: ZH_UI_LOCALE },
+        env: { LANG: 'en_US.UTF-8' },
+        expectedPark: '停放剪贴板'
+      }
+    ]
+
+    for (const sc of scenarios) {
+      const host = mockHost({ capabilities: ['storage:own'], storage: sc.storage })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: createExecDouble().execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          getEnv: () => sc.env
+        }),
+        { host }
+      )
+      assert.equal(getLatestStatusBarById(host, 'park').text, sc.expectedPark, `case=${sc.label}`)
+      allWorkerAudits.push({
+        name: `W3-12:${sc.label}`,
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+  })
+
+  test('W3-13: worker imageRead (thumb & chunked full, missing, invalid IDs) and thumbWrite (60 KB ok / 70 KB rejected)', async () => {
+    const host = mockHost({ capabilities: ['storage:own'] })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: createExecDouble().execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH
+      }),
+      { host }
+    )
+
+    // Upload a 1.5 MB PNG
+    const totalBytes = Math.floor(1.5 * 1024 * 1024)
+    const png = makeTestPng(totalBytes, 640, 480, 0x3b)
+    png[IMAGE_CHUNK_BYTES] = 0xef
+    const expectedSha = computeSha256(png)
+
+    await worker.request('imageWrite', {
+      uploadId: 'w3-13-up',
+      seq: 0,
+      dataB64: png.subarray(0, IMAGE_CHUNK_BYTES).toString('base64'),
+      last: false,
+      w: 640,
+      h: 480
+    })
+    const uploaded = await worker.request('imageWrite', {
+      uploadId: 'w3-13-up',
+      seq: 1,
+      dataB64: png.subarray(IMAGE_CHUNK_BYTES).toString('base64'),
+      last: true
+    })
+    assert.equal(uploaded.ok, true)
+    if (!uploaded.ok || !uploaded.image) assert.fail('expected upload ok')
+    const id = uploaded.image.id
+
+    // Read full image in 2 chunks to done
+    const r0 = await worker.request('imageRead', { id, kind: 'full', offset: 0 })
+    assert.equal(r0.ok, true)
+    if (!r0.ok) assert.fail('expected r0 ok')
+    assert.equal(r0.done, false)
+    assert.equal(r0.mime, 'image/png')
+    const b0 = Buf.from(r0.dataB64, 'base64')
+
+    const r1 = await worker.request('imageRead', { id, kind: 'full', offset: b0.byteLength })
+    assert.equal(r1.ok, true)
+    if (!r1.ok) assert.fail('expected r1 ok')
+    assert.equal(r1.done, true)
+    assert.equal(r1.mime, 'image/png')
+    const b1 = Buf.from(r1.dataB64, 'base64')
+    assert.equal(computeSha256(Buf.concat([b0, b1])), expectedSha)
+
+    // Missing & invalid IDs
+    assert.deepEqual(
+      await worker.request('imageRead', {
+        id: '00000000000000000000000000000000',
+        kind: 'full',
+        offset: 0
+      }),
+      { ok: false, reason: 'missing' }
+    )
+    for (const badId of ['../x', '0123456789ABCDEF0123456789abcdef', '0123456789abcdef0123456789abcde']) {
+      assert.deepEqual(
+        await worker.request('imageRead', { id: badId, kind: 'full', offset: 0 }),
+        { ok: false, reason: 'invalid_id' }
+      )
+      assert.deepEqual(
+        await worker.request('thumbWrite', { id: badId, dataB64: Buf.alloc(8).toString('base64') }),
+        { ok: false, reason: 'invalid_id' }
+      )
+    }
+
+    // thumbWrite 70 KB -> rejected (too_big); 60 KB -> ok & readable via imageRead thumb
+    assert.deepEqual(
+      await worker.request('thumbWrite', {
+        id,
+        dataB64: Buf.alloc(70 * 1024, 0xaa).toString('base64')
+      }),
+      { ok: false, reason: 'too_big' }
+    )
+    const okThumb = Buf.alloc(60 * 1024, 0x55)
+    assert.deepEqual(
+      await worker.request('thumbWrite', { id, dataB64: okThumb.toString('base64') }),
+      { ok: true }
+    )
+    const thumbRes = await worker.request('imageRead', { id, kind: 'thumb', offset: 0 })
+    assert.equal(thumbRes.ok, true)
+    if (!thumbRes.ok) assert.fail('expected thumb read ok')
+    assert.equal(thumbRes.done, true)
+    assert.equal(thumbRes.mime, 'image/jpeg')
+    assert.equal(computeSha256(Buf.from(thumbRes.dataB64, 'base64')), computeSha256(okThumb))
+
+    allWorkerAudits.push({
+      name: 'W3-13',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+  })
+
+  test('W3-15: parkClipboard text budget pre-check blocks writes with danger "停放失败" + budgetFull when >240KB, and succeeds when evicting deleted fits budget', async () => {
+    const baseNow = new Date(2026, 11, 10, 15, 40, 0).getTime()
+    // 5,000 Chinese chars = 15,000 UTF-8 bytes per item; 16 items = ~240,000 bytes!
+    const makeBigItem = (i: number) => ({
+      id: `big-${i}`,
+      text: `${String(i).padStart(2, '0')}${'汉'.repeat(4998)}`,
+      parkedAt: baseNow - (i + 1) * 1000,
+      updatedAt: baseNow - (i + 1) * 1000
+    })
+
+    // 1) Over 240,000 bytes in items alone (16 x 5,000 Chinese chars) -> rejects parkClipboard with ZERO writes!
+    {
+      const clock = new FakeClock(baseNow)
+      const fullItems = Array.from({ length: 16 }, (_, i) => makeBigItem(i))
+      const draftsFull: DraftsData = { v: 1, items: fullItems, deleted: [] }
+      assert.ok(
+        new TextEncoder().encode(JSON.stringify(draftsFull)).byteLength > DRAFTS_BUDGET_BYTES - 5000
+      )
+
+      const double = createExecDouble([{ kind: 'ok', stdout: '汉'.repeat(2000) }])
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: ZH_UI_LOCALE, drafts: toJsonDrafts(draftsFull) }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(host.callsOf('storage.set').length, 0)
+      assert.equal(getInboxEntriesFromStorage(host).length, 0)
+
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.icon, 'warning')
+      assert.equal(parkItem.text, '停放失败')
+      assert.equal(parkItem.tone, 'danger')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        '上次 15:40：On Deck 存不下更多草稿了；删掉几条长草稿再停放'
+      )
+
+      // Timer should be RESULT_MS_WARN (6s)
+      await clock.advance(RESULT_MS_WARN - 100)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '停放失败')
+      await clock.advance(100)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '停放剪贴板')
+
+      allWorkerAudits.push({
+        name: 'W3-15:budget-full-zh',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 2) Same budget-full check in English
+    {
+      const clock = new FakeClock(baseNow)
+      const fullItems = Array.from({ length: 16 }, (_, i) => makeBigItem(i))
+      const double = createExecDouble([{ kind: 'ok', stdout: '汉'.repeat(2000) }])
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { drafts: toJsonDrafts({ v: 1, items: fullItems, deleted: [] }) }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(host.callsOf('storage.set').length, 0)
+      const parkItem = getLatestStatusBarById(host, 'park')
+      assert.equal(parkItem.text, 'Park failed')
+      assert.equal(parkItem.tone, 'danger')
+      assert.equal(
+        parkItem.tooltip?.split('\n').at(-1),
+        'Last 15:40: On Deck is full; delete a few long drafts, then park again'
+      )
+
+      allWorkerAudits.push({
+        name: 'W3-15:budget-full-en',
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
+
+    // 3) 10 items + 10 deleted (>240KB combined, but evicting deleted fits within 240KB) -> parks normally!
+    {
+      const clock = new FakeClock(baseNow)
+      const tenItems = Array.from({ length: 10 }, (_, i) => makeBigItem(i))
+      const tenDeleted = Array.from({ length: 10 }, (_, i) => ({
+        id: `del-${i}`,
+        text: `${String(i).padStart(2, '0')}${'字'.repeat(4998)}`,
+        parkedAt: baseNow - (i + 20) * 1000,
+        deletedAt: baseNow - (i + 1) * 1000
+      }))
+      const double = createExecDouble([{ kind: 'ok', stdout: '放得下的新草稿' }])
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: {
+          uiLocale: ZH_UI_LOCALE,
+          drafts: toJsonDrafts({ v: 1, items: tenItems, deleted: tenDeleted })
+        }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: double.execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          now: clock.now,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout
+        }),
+        { host }
+      )
+
+      await worker.command(COMMAND_PARK_CLIPBOARD)
+      assert.equal(getInboxEntriesFromStorage(host).length, 1)
+      assert.equal(getLatestStatusBarById(host, 'park').text, '已停放')
+      assert.equal(getLatestStatusBarById(host, 'park').tone, 'success')
+
+      allWorkerAudits.push({
+        name: 'W3-15:budget-fits-after-evict',
+        host,
+        externalSetKeys: [],
+        allowWorkerParkWrites: true,
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
   })
 
   test('W2-15: across all worker tests, worker ONLY sets new inbox.* keys and ONLY deletes own older copied inbox.* keys, never writes drafts/compose/uiLocale/backups, ZERO refusals', () => {

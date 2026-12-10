@@ -5,6 +5,7 @@ import './protocol'
 import { formatClockTime, formatRelativeTime, getMessages } from './i18n'
 import {
   COPY_PREVIEW_CHARS,
+  IMAGE_GC_DEBOUNCE_MS,
   MAX_CLIPBOARD_BYTES,
   MAX_DRAFT_LENGTH,
   OPEN_MISS_MS,
@@ -12,16 +13,22 @@ import {
   RESULT_MS_OK,
   RESULT_MS_WARN,
   SCHEMA_VERSION,
+  STORAGE_KEY_COMPOSE,
   STORAGE_KEY_DRAFTS,
   STORAGE_KEY_UI_LOCALE,
   TOOLTIP_PREVIEW_CHARS,
   applyInbox,
+  collectReferencedImageIds,
   countParked,
   decidePark,
+  fitDraftsBudget,
   formatNumber,
   getCopyText,
+  getDraftPreviewLabel,
   isInboxKey,
+  isValidImageId,
   makeInboxKey,
+  parseCompose,
   parseDrafts,
   parseInboxOp,
   parseUiLocale,
@@ -32,6 +39,12 @@ import {
   type InboxEntry,
   type InboxParkOp
 } from './model'
+import {
+  createImageStore,
+  getDefaultImagesDir,
+  type ImageStore,
+  type ImageStoreFsOps
+} from './image-store'
 
 declare const process: {
   readonly execPath: string
@@ -95,12 +108,15 @@ export type ExecFileFn = (
 export interface WorkerDeps {
   execFile: ExecFileFn
   getExecPath: () => string
-  getSystemLocale: () => string
+  /** Deprecated in v0.3: fallback locale is fixed to `'en'` (31 §6). Retained as optional for caller compatibility. */
+  getSystemLocale?: () => string
   getEnv: () => Record<string, string | undefined>
   now: () => number
   setTimeout: (fn: () => void, ms: number) => TimerHandle
   clearTimeout: (handle: TimerHandle) => void
   pluginKey?: string
+  imagesDir?: string
+  imageStoreFsOps?: Partial<ImageStoreFsOps>
 }
 
 export type WorkerModuleInstance = {
@@ -109,7 +125,7 @@ export type WorkerModuleInstance = {
 }
 
 type ReadWorkerViewResult =
-  | { status: 'ok'; view: DraftsData; entries: InboxEntry[] }
+  | { status: 'ok'; drafts: DraftsData; view: DraftsData; entries: InboxEntry[] }
   | { status: 'error' }
 
 type ReadClipboardResult =
@@ -120,7 +136,6 @@ type ReadClipboardResult =
 const defaultDeps: WorkerDeps = {
   execFile: nodeExecFile as ExecFileFn,
   getExecPath: () => process.execPath,
-  getSystemLocale: () => Intl.DateTimeFormat().resolvedOptions().locale,
   getEnv: () => process.env,
   now: () => Date.now(),
   setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
@@ -192,12 +207,13 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
   const deps: WorkerDeps = {
     execFile: overrides?.execFile ?? defaultDeps.execFile,
     getExecPath: overrides?.getExecPath ?? defaultDeps.getExecPath,
-    getSystemLocale: overrides?.getSystemLocale ?? defaultDeps.getSystemLocale,
     getEnv: overrides?.getEnv ?? defaultDeps.getEnv,
     now: overrides?.now ?? defaultDeps.now,
     setTimeout: overrides?.setTimeout ?? defaultDeps.setTimeout,
     clearTimeout: overrides?.clearTimeout ?? defaultDeps.clearTimeout,
-    pluginKey: overrides?.pluginKey
+    pluginKey: overrides?.pluginKey,
+    imagesDir: overrides?.imagesDir,
+    imageStoreFsOps: overrides?.imageStoreFsOps
   }
 
   let disposables: Disposable[] = []
@@ -238,7 +254,18 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     let lastShownVisibleSeq = 0
     let openCheckTimer: TimerHandle | null = null
     let openCheckToken = 0
+    let gcTimer: TimerHandle | null = null
+    let gcToken = 0
+    let gcTail: Promise<void> = Promise.resolve()
     let commandTail: Promise<void> = Promise.resolve()
+
+    const imageStore: ImageStore = createImageStore({
+      dir: deps.imagesDir ?? getDefaultImagesDir(),
+      now: deps.now,
+      setTimeout: deps.setTimeout,
+      clearTimeout: deps.clearTimeout,
+      fsOps: deps.imageStoreFsOps
+    })
 
     const lastLines: Record<StatusBarItemId, string | undefined> = {
       park: undefined,
@@ -281,15 +308,25 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       openCheckToken += 1
     }
 
+    function clearGcTimer(): void {
+      if (gcTimer !== null) {
+        deps.clearTimeout(gcTimer)
+        gcTimer = null
+      }
+      gcToken += 1
+    }
+
     activeCleanup = () => {
       clearItemTimer('park')
       clearItemTimer('copy')
       clearItemTimer('count')
       clearOpenCheckTimer()
+      clearGcTimer()
+      imageStore.dispose()
     }
 
     function currentLocale(): string {
-      return cachedUiLocale ?? deps.getSystemLocale()
+      return cachedUiLocale ?? 'en'
     }
 
     function currentMessages() {
@@ -350,7 +387,82 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       )
       const entries = settled.filter((entry): entry is InboxEntry => entry !== null)
       const view = applyInbox(parsedDrafts.data, entries)
-      return { status: 'ok', view, entries }
+      return { status: 'ok', drafts: parsedDrafts.data, view, entries }
+    }
+
+    function runWorkerGarbageCollection(): Promise<void> {
+      const task = async (): Promise<void> => {
+        if (disposed) return
+        let keys: string[]
+        let rawDrafts: JsonValue | null
+        let rawCompose: JsonValue | null
+        try {
+          ;[keys, rawDrafts, rawCompose] = await Promise.all([
+            orca.storage.keys(),
+            orca.storage.get(STORAGE_KEY_DRAFTS),
+            orca.storage.get(STORAGE_KEY_COMPOSE)
+          ])
+        } catch {
+          // Never run GC with incomplete storage state.
+          return
+        }
+        if (disposed) return
+
+        const keySet = new Set(keys)
+        const draftsInput =
+          rawDrafts === null && !keySet.has(STORAGE_KEY_DRAFTS) ? undefined : rawDrafts
+        const composeInput =
+          rawCompose === null && !keySet.has(STORAGE_KEY_COMPOSE) ? undefined : rawCompose
+        const parsedDrafts = parseDrafts(draftsInput)
+        const parsedCompose = parseCompose(composeInput)
+        if (parsedDrafts.status === 'corrupt' || parsedCompose.status === 'corrupt') {
+          // Never delete images while drafts or compose is corrupt and awaiting recovery.
+          return
+        }
+
+        const inboxKeys = keys.filter(isInboxKey)
+        const inboxEntries: InboxEntry[] = []
+        for (const key of inboxKeys) {
+          if (disposed) return
+          let raw: JsonValue | null
+          try {
+            raw = await orca.storage.get(key)
+          } catch {
+            // Abort GC if any inbox entry cannot be read safely.
+            return
+          }
+          const op = parseInboxOp(raw)
+          if (op) {
+            inboxEntries.push({ key, op })
+          }
+        }
+        if (disposed) return
+
+        const referencedIds = collectReferencedImageIds({
+          drafts: parsedDrafts.data,
+          compose: parsedCompose.data,
+          inboxOps: inboxEntries
+        })
+        await imageStore.runGarbageCollection(referencedIds)
+      }
+
+      const run = gcTail.then(task, task)
+      gcTail = run.then(
+        () => undefined,
+        () => undefined
+      )
+      return run
+    }
+
+    function scheduleGarbageCollection(): void {
+      if (disposed) return
+      clearGcTimer()
+      const token = gcToken
+      gcTimer = deps.setTimeout(() => {
+        if (disposed || gcToken !== token) return
+        gcTimer = null
+        void runWorkerGarbageCollection()
+      }, IMAGE_GC_DEBOUNCE_MS)
     }
 
     async function updateStatusBar(params: {
@@ -372,13 +484,21 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       const msg = getMessages(locale)
       const latest = view ? pickLatest(view) : null
       const latestInfo = latest
-        ? {
-            preview: truncatePreview(latest.text, TOOLTIP_PREVIEW_CHARS),
-            copiedAgo:
-              latest.copiedAt !== undefined
-                ? formatRelativeTime(latest.copiedAt, now, locale)
-                : undefined
-          }
+        ? (() => {
+            const textPreview = truncatePreview(latest.text, TOOLTIP_PREVIEW_CHARS)
+            const imageCount = latest.images?.length ?? 0
+            return {
+              preview:
+                textPreview.length > 0 || imageCount === 0
+                  ? textPreview
+                  : msg.imageOnlyPreview,
+              copiedAgo:
+                latest.copiedAt !== undefined
+                  ? formatRelativeTime(latest.copiedAt, now, locale)
+                  : undefined,
+              imageCount
+            }
+          })()
         : null
       return msg.statusBar.copyTooltip(latestInfo, lastLines.copy)
     }
@@ -390,7 +510,7 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       return count > 0 && latest
         ? msg.statusBar.countTooltipWithDrafts(
             count,
-            truncatePreview(latest.text, TOOLTIP_PREVIEW_CHARS),
+            getDraftPreviewLabel(latest, locale, TOOLTIP_PREVIEW_CHARS),
             openFailed,
             lastLines.count
           )
@@ -780,6 +900,26 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         at: now
       }
 
+      const simulated = applyInbox(readRes.drafts, [
+        ...readRes.entries,
+        { key: inboxKey, op: parkOp }
+      ])
+      const budget = fitDraftsBudget(simulated)
+      if (!budget.ok) {
+        lastLines.park = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.parkLast.budgetFull
+        )
+        await showTemporaryResult('park', {
+          icon: 'warning',
+          text: msg.statusBar.parkResultLabels.failed,
+          tone: 'danger',
+          tooltip: msg.statusBar.parkTooltip(lastLines.park),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
       try {
         await orca.storage.set(inboxKey, parkOp as unknown as JsonValue)
       } catch (err) {
@@ -859,6 +999,25 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         return
       }
 
+      const imageCount = latest.images?.length ?? 0
+      if (latest.text.length === 0 && imageCount > 0) {
+        const now = deps.now()
+        const locale = currentLocale()
+        const msg = getMessages(locale)
+        lastLines.copy = msg.statusBar.lastLine(
+          formatClockTime(now),
+          msg.statusBar.copyLast.copyImageFailed
+        )
+        await showTemporaryResult('copy', {
+          icon: 'warning',
+          text: msg.statusBar.copyResultLabels.failed,
+          tone: 'danger',
+          tooltip: buildCopyTooltip(readRes.view, now, locale),
+          durationMs: RESULT_MS_WARN
+        })
+        return
+      }
+
       const copyRes = await copyText(getCopyText(latest))
       if (disposed) return
 
@@ -924,7 +1083,12 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
       if (disposed) return
       lastLines.copy = msg.statusBar.lastLine(
         formatClockTime(now),
-        msg.statusBar.copyLast.copied(truncatePreview(latest.text, COPY_PREVIEW_CHARS))
+        imageCount > 0
+          ? msg.statusBar.copyLast.copiedTextWithImages(
+              truncatePreview(latest.text, COPY_PREVIEW_CHARS),
+              imageCount
+            )
+          : msg.statusBar.copyLast.copied(truncatePreview(latest.text, COPY_PREVIEW_CHARS))
       )
       await showTemporaryResult('copy', {
         icon: 'check',
@@ -1018,6 +1182,27 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
     )
 
     disposables.push(
+      orca.panels.handle('imageWrite', (input) => imageStore.handleImageWrite(input))
+    )
+
+    disposables.push(
+      orca.panels.handle('imageRead', (input) => imageStore.handleImageRead(input))
+    )
+
+    disposables.push(
+      orca.panels.handle('thumbWrite', (input) => imageStore.handleThumbWrite(input))
+    )
+
+    disposables.push(
+      orca.panels.handle('imageCopy', async (input) => {
+        if (!input || !isValidImageId(input.id)) {
+          return { ok: false, reason: 'invalid_id' as const }
+        }
+        return { ok: false, reason: 'copy_failed' as const }
+      })
+    )
+
+    disposables.push(
       orca.commands.register(COMMAND_OPEN, () =>
         enqueueCommand(async () => {
           await handleOpen()
@@ -1049,16 +1234,25 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
         if (disposed) return
         if (!change || change.key === STORAGE_KEY_UI_LOCALE) {
           void loadUiLocale().then(() => refreshStatusBar())
+          if (!change) {
+            scheduleGarbageCollection()
+          }
           return
         }
         if (change.key === STORAGE_KEY_DRAFTS || isInboxKey(change.key)) {
           void refreshStatusBar()
+          scheduleGarbageCollection()
+          return
+        }
+        if (change.key === STORAGE_KEY_COMPOSE) {
+          scheduleGarbageCollection()
         }
       })
     )
 
     await loadUiLocale()
     await refreshStatusBar()
+    await runWorkerGarbageCollection()
   }
 
   return { default: activate, deactivate }
