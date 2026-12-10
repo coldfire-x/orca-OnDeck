@@ -10,6 +10,7 @@ import {
   STORAGE_KEY_COMPOSE,
   STORAGE_KEY_DRAFTS,
   STORAGE_KEY_UI_LOCALE,
+  UI_LOCALE_VERSION,
   applyInbox,
   canPark,
   clampCopyStepIndex,
@@ -32,6 +33,7 @@ import {
   markCopied,
   nextCopyStepIndex,
   nextUniqueBackupKey,
+  normalizeUiLocale,
   parkDraft,
   parseCompose,
   parseDrafts,
@@ -182,6 +184,13 @@ export interface PanelControllerDeps {
   storage: StorageApi
   plugin: PluginBridgeApi
   locale: string
+  /**
+   * Whether `locale` came from Orca's `hello` handshake. Defaults to `true` when
+   * omitted so tests passing an explicit locale exercise `uiLocale` persistence;
+   * `main.ts` passes `fromHello` from `waitForPanelLocale(...)`. When `false`,
+   * `uiLocale` is never written to storage.
+   */
+  localeFromHello?: boolean
   files?: SaveAsApi
   saveAs?: SaveAsFn
   generateThumb?: GenerateThumbFn
@@ -940,10 +949,13 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     )
   }
 
+  const localeFromHello = deps.localeFromHello !== false
+
   const syncUiLocale = async (): Promise<void> => {
     if (disposed || state.loadState !== 'ready') return
-    const currentLocale = typeof state.locale === 'string' ? state.locale : ''
-    if (currentLocale.trim().length === 0) return
+    if (!localeFromHello) return
+    if (typeof state.locale !== 'string' || state.locale.trim().length === 0) return
+    const currentLocale = normalizeUiLocale(state.locale)
 
     let rawLocale: JsonValue | null
     try {
@@ -959,7 +971,7 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     }
 
     try {
-      await storage.set(STORAGE_KEY_UI_LOCALE, { v: 1, locale: currentLocale })
+      await storage.set(STORAGE_KEY_UI_LOCALE, { v: UI_LOCALE_VERSION, locale: currentLocale })
     } catch {
       // Silently ignore write error so panel renders normally without errors.
     }

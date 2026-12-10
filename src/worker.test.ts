@@ -211,7 +211,7 @@ function lastTooltipSegment(tooltip?: string): string {
   return tooltip!.split(' · ').at(-1) ?? ''
 }
 
-const ZH_UI_LOCALE: JsonValue = { v: 1, locale: 'zh-CN' }
+const ZH_UI_LOCALE: JsonValue = { v: 2, locale: 'zh-CN' }
 
 function makeTestPng(size: number, width = 800, height = 600, fill = 0x2a): NodeBufferLike {
   const out = Buf.alloc(Math.max(24, size), fill)
@@ -2729,7 +2729,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     }
   })
 
-  test('W2-17: uiLocale={v:1,locale:"en"} overrides system locale zh-CN for all 3 items, results, and tooltips', async () => {
+  test('W2-17: uiLocale={v:2,locale:"en"} overrides system locale zh-CN for all 3 items, results, and tooltips', async () => {
     const clock = new FakeClock(new Date(2026, 11, 10, 14, 50, 0).getTime())
     const double = createExecDouble([
       { kind: 'ok', stdout: 'English mode draft' },
@@ -2737,7 +2737,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     ])
     const host = mockHost({
       capabilities: ['storage:own'],
-      storage: { uiLocale: { v: 1, locale: 'en' } }
+      storage: { uiLocale: { v: 2, locale: 'en' } }
     })
     const worker = await mountWorker(
       createWorker({
@@ -2863,7 +2863,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     ])
     const host = mockHost({
       capabilities: ['storage:own'],
-      storage: { uiLocale: { v: 1, locale: 'zh-CN' } }
+      storage: { uiLocale: { v: 2, locale: 'zh-CN' } }
     })
     const worker = await mountWorker(
       createWorker({
@@ -2893,7 +2893,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
         null,
         h(
           Button,
-          { onPress: () => storage.set('uiLocale', { v: 1, locale: 'en' }) },
+          { onPress: () => storage.set('uiLocale', { v: 2, locale: 'en' }) },
           'switch-en'
         )
       )
@@ -3434,7 +3434,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       const host = mockHost({
         capabilities: ['storage:own'],
         storage: {
-          uiLocale: { v: 1, locale: 'en' },
+          uiLocale: { v: 2, locale: 'en' },
           drafts: toJsonDrafts({
             v: 1,
             items: [
@@ -3485,7 +3485,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const scenarios = [
       {
         label: 'uiLocale-en',
-        storage: { uiLocale: { v: 1, locale: 'en' } as JsonValue },
+        storage: { uiLocale: { v: 2, locale: 'en' } as JsonValue },
         env: { LANG: 'zh_CN.UTF-8' },
         expectedPark: 'Park clipboard'
       },
@@ -4030,7 +4030,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       )
       const host = mockHost({
         capabilities: ['storage:own'],
-        storage: { uiLocale: { v: 1, locale: 'en' } }
+        storage: { uiLocale: { v: 2, locale: 'en' } }
       })
       const worker = await mountWorker(
         createWorker({
@@ -4985,7 +4985,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
     const host = mockHost({
       capabilities: ['storage:own'],
       storage: {
-        uiLocale: { v: 1, locale: 'en' },
+        uiLocale: { v: 2, locale: 'en' },
         drafts: toJsonDrafts(initialDrafts)
       }
     })
@@ -5104,7 +5104,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       const host = mockHost({
         capabilities: ['storage:own'],
         storage: {
-          uiLocale: { v: 1, locale: 'en' },
+          uiLocale: { v: 2, locale: 'en' },
           drafts: toJsonDrafts({
             v: 1,
             items: [{ id: 'd1', text: secretDraft, parkedAt: baseNow - 60_000, updatedAt: baseNow - 60_000 }],
@@ -5184,7 +5184,7 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
 
       const host = mockHost({
         capabilities: ['storage:own'],
-        storage: { uiLocale: { v: 1, locale: 'en' } },
+        storage: { uiLocale: { v: 2, locale: 'en' } },
         results: {
           'statusBar.update': (params: unknown) => {
             const p = params as StatusBarUpdateParams
@@ -5367,6 +5367,91 @@ describe('On Deck v0.2 worker (W2-01 ~ W2-19)', () => {
       refusals: [...worker.refusals]
     })
     await worker.deactivate()
+  })
+
+  test('Y-01: worker ignores legacy { v: 1, locale: "zh-CN" } immediately, renders English without opening panel, logs no errors, and writes nothing', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        uiLocale: { v: 1, locale: 'zh-CN' },
+        drafts: toJsonDrafts({
+          v: 1,
+          items: [
+            {
+              id: 'd-legacy',
+              text: 'Owner draft',
+              parkedAt: 1_700_000_000_000,
+              updatedAt: 1_700_000_000_000
+            }
+          ],
+          deleted: []
+        })
+      }
+    })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: createExecDouble().execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        getEnv: () => ({ LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' })
+      }),
+      { host }
+    )
+
+    assert.equal(getLatestStatusBarById(host, 'park').text, 'Park clipboard')
+    assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest')
+    assert.equal(getLatestStatusBarById(host, 'count').text, '1 on deck')
+    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes('1 draft parked'), true)
+    assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true)
+    assert.deepEqual(host.callsOf('storage.set'), [])
+    assert.deepEqual(host.callsOf('storage.delete'), [])
+    assert.deepEqual(worker.logs, [])
+
+    allWorkerAudits.push({
+      name: 'Y-01',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+  })
+
+  test('Y-05: bad uiLocale values ({ v: 2 }, { v: 3, locale: "en" }, { v: 2, locale: "" }) fall back to English without errors or writes', async () => {
+    const badValues: Array<{ label: string; value: JsonValue }> = [
+      { label: 'v2-missing-locale', value: { v: 2 } },
+      { label: 'v3-en', value: { v: 3, locale: 'en' } },
+      { label: 'v2-empty-locale', value: { v: 2, locale: '' } }
+    ]
+
+    for (const tc of badValues) {
+      const host = mockHost({
+        capabilities: ['storage:own'],
+        storage: { uiLocale: tc.value }
+      })
+      const worker = await mountWorker(
+        createWorker({
+          execFile: createExecDouble().execFile,
+          getExecPath: () => DEFAULT_EXEC_PATH,
+          getEnv: () => ({ LANG: 'zh_CN.UTF-8', LC_ALL: 'zh_CN.UTF-8' })
+        }),
+        { host }
+      )
+
+      assert.equal(getLatestStatusBarById(host, 'park').text, 'Park clipboard', tc.label)
+      assert.equal(getLatestStatusBarById(host, 'copy').text, 'Copy latest', tc.label)
+      assert.equal(getLatestStatusBarById(host, 'count').tooltip?.includes(EN_GROUP_HINT), true, tc.label)
+      assert.deepEqual(host.callsOf('storage.set'), [], `${tc.label} must not write`)
+      assert.deepEqual(worker.logs, [], `${tc.label} must not log errors`)
+
+      allWorkerAudits.push({
+        name: `Y-05:${tc.label}`,
+        host,
+        externalSetKeys: [],
+        logs: [...worker.logs],
+        refusals: [...worker.refusals]
+      })
+      await worker.deactivate()
+    }
   })
 
   test('W2-15: across all worker tests, worker ONLY sets new inbox.* keys and ONLY deletes own older copied inbox.* keys, never writes drafts/compose/uiLocale/backups, ZERO refusals', () => {

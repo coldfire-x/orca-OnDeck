@@ -549,7 +549,7 @@ async function mountSharedPair(options?: {
   const host = mockHost({
     capabilities: ['storage:own'],
     storage: {
-      uiLocale: { v: 1, locale },
+      uiLocale: { v: 2, locale },
       ...(options?.storage ?? {})
     },
     ...(options?.results ? { results: options.results } : {})
@@ -657,7 +657,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       capabilities: ['storage:own'],
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '已有草稿', tFail - 10 * MIN)]),
-        uiLocale: { v: 1, locale: 'zh-CN' }
+        uiLocale: { v: 2, locale: 'zh-CN' }
       }
     })
 
@@ -769,7 +769,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       capabilities: ['storage:own'],
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '基础草稿', tSerial - 10 * MIN)]),
-        uiLocale: { v: 1, locale: 'zh-CN' }
+        uiLocale: { v: 2, locale: 'zh-CN' }
       }
     })
 
@@ -1310,7 +1310,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
             throw hostError('unavailable', 'Storage read error on drafts')
           }
           if (params.key === 'uiLocale') {
-            return { value: { v: 1, locale: 'zh-CN' } }
+            return { value: { v: 2, locale: 'zh-CN' } }
           }
           if (params.key === existingInboxKey) {
             return { value: existingInboxValue }
@@ -1364,7 +1364,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       capabilities: ['storage:own'],
       storage: {
         drafts: { v: 9 } as unknown as JsonValue,
-        uiLocale: { v: 1, locale: 'zh-CN' },
+        uiLocale: { v: 2, locale: 'zh-CN' },
         [validKey]: validOp,
         [badKey]: badOp
       }
@@ -1451,7 +1451,7 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
       capabilities: ['storage:own'],
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '初始共享草稿', t0 - 10 * MIN)]),
-        uiLocale: { v: 1, locale: 'zh-CN' }
+        uiLocale: { v: 2, locale: 'zh-CN' }
       },
       results: {
         'storage.keys': async () => {
@@ -1734,5 +1734,78 @@ describe('On Deck v0.3 cross-mounted dual-writer suite (D-01 ~ D-10)', () => {
 
     await coldPanel.dispose()
     await pair.cleanup()
+  })
+
+  test('Y-01 & Y-04: worker ignores legacy v1 zh-CN immediately, then live-updates when panel mounts with hello zh-CN and switches to hello en', async () => {
+    const host = mockHost({
+      capabilities: ['storage:own'],
+      storage: {
+        uiLocale: { v: 1, locale: 'zh-CN' }
+      }
+    })
+    const clock = new ControllableClock(1_700_000_000_000)
+    const execDouble = createControllableExecDouble()
+    const worker = await mountWorker(
+      createWorker({
+        execFile: execDouble.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout
+      }),
+      { host }
+    )
+
+    // Before panel ever opens, legacy v1 zh-CN is ignored -> worker renders English, ZERO writes
+    assert.equal(latestStatusBar(host, 'park')?.text, 'Park clipboard')
+    assert.equal(latestStatusBar(host, 'copy')?.text, 'Copy latest')
+    assert.deepEqual(host.callsOf('storage.set'), [])
+
+    // 1) Panel mounts with hello locale 'zh-CN' -> writes { v: 2, locale: 'zh-CN' } -> worker updates live to Chinese
+    const zhPanel = await mountPanelOnHost({
+      host,
+      locale: 'zh-CN',
+      panelClock: clock
+    })
+    assert.deepEqual(host.data().storage.uiLocale, { v: 2, locale: 'zh-CN' })
+    await flushMicrotasks()
+    assert.equal(latestStatusBar(host, 'park')?.text, '停放剪贴板')
+    assert.equal(latestStatusBar(host, 'copy')?.text, '复制最新')
+    assert.equal(
+      (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
+      1
+    )
+    await zhPanel.dispose()
+
+    // 2) Remount panel with unchanged hello locale 'zh-CN' -> skips redundant write
+    const zhPanel2 = await mountPanelOnHost({
+      host,
+      locale: 'zh-CN',
+      panelClock: clock
+    })
+    assert.equal(
+      (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
+      1
+    )
+    await zhPanel2.dispose()
+
+    // 3) Orca UI language switches to 'en' -> panel writes { v: 2, locale: 'en' } -> worker updates live to English
+    const enPanel = await mountPanelOnHost({
+      host,
+      locale: 'en',
+      panelClock: clock
+    })
+    assert.deepEqual(host.data().storage.uiLocale, { v: 2, locale: 'en' })
+    await flushMicrotasks()
+    assert.equal(latestStatusBar(host, 'park')?.text, 'Park clipboard')
+    assert.equal(latestStatusBar(host, 'copy')?.text, 'Copy latest')
+    assert.equal(
+      (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
+      2
+    )
+
+    assertCleanWorker(worker, 'Y-01 & Y-04 dual-writer')
+    await enPanel.dispose()
+    await worker.deactivate()
   })
 })

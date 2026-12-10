@@ -8,6 +8,21 @@
   </head>
   <body>
     <main id="app" class="panel-root"></main>
+    <script>
+      ;(() => {
+        const w = window
+        if (w.orca && typeof w.orca.on === 'function') {
+          w.__ondeckHelloThemeSeen = false
+          const sub = w.orca.on('theme', () => {
+            w.__ondeckHelloThemeSeen = true
+            try {
+              sub.dispose()
+            } catch {}
+          })
+          w.__ondeckHelloThemeSub = sub
+        }
+      })()
+    </script>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

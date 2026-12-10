@@ -1,6 +1,7 @@
 import type { OrcaFrameApi } from 'orca/frame'
 import { MAX_THUMB_BYTES, type ImageMime } from '../model'
 import { createPanelController } from './controller'
+import { waitForPanelLocale, type EarlyHelloCapture } from './hello-locale'
 import { createPanelView } from './view'
 
 declare const orca: OrcaFrameApi
@@ -58,15 +59,57 @@ async function generateThumb(bytes: Uint8Array, mime: ImageMime): Promise<string
   }
 }
 
-function bootstrap(): void {
+type EarlyHelloWindow = Window & {
+  __ondeckHelloThemeSeen?: boolean
+  __ondeckHelloThemeSub?: { dispose(): void }
+}
+
+async function bootstrap(): Promise<void> {
   const root = document.getElementById('app')
   if (!root) return
+
+  const abortController = typeof AbortController === 'function' ? new AbortController() : null
+  let unloaded = false
+  const onEarlyUnload = (): void => {
+    unloaded = true
+    abortController?.abort()
+  }
+  window.addEventListener('pagehide', onEarlyUnload)
+  window.addEventListener('beforeunload', onEarlyUnload)
+
+  const earlyWindow = window as EarlyHelloWindow
+  const earlyCapture: EarlyHelloCapture = {
+    get themeSeen() {
+      return earlyWindow.__ondeckHelloThemeSeen === true
+    },
+    dispose() {
+      const sub = earlyWindow.__ondeckHelloThemeSub
+      earlyWindow.__ondeckHelloThemeSub = undefined
+      try {
+        sub?.dispose()
+      } catch {
+        // Ignore disposal errors
+      }
+    }
+  }
+
+  const { locale, fromHello } = await waitForPanelLocale({
+    frame: orca,
+    earlyCapture,
+    navigatorLanguage: typeof navigator !== 'undefined' ? navigator.language : undefined,
+    signal: abortController?.signal
+  })
+
+  window.removeEventListener('pagehide', onEarlyUnload)
+  window.removeEventListener('beforeunload', onEarlyUnload)
+  if (unloaded) return
 
   const filesApi = orca.files
   const controller = createPanelController({
     storage: orca.storage,
     plugin: orca.plugin,
-    locale: orca.locale,
+    locale,
+    localeFromHello: fromHello,
     files: filesApi,
     saveAs: filesApi ? (options) => filesApi.saveAs(options) : undefined,
     generateThumb
@@ -100,4 +143,4 @@ function bootstrap(): void {
   window.addEventListener('beforeunload', cleanup)
 }
 
-bootstrap()
+void bootstrap()

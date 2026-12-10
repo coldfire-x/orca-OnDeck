@@ -196,6 +196,7 @@ async function mountController(options?: {
   results?: Record<string, unknown>
   requests?: MockRequests
   locale?: string
+  localeFromHello?: boolean
   visible?: boolean
   initialTime?: number
   waitReady?: boolean
@@ -267,6 +268,7 @@ async function mountController(options?: {
     storage: bridge.storage,
     plugin: bridge.plugin,
     locale: options?.locale ?? 'zh-CN',
+    localeFromHello: options?.localeFromHello,
     saveAs: options?.saveAs,
     generateThumb: options?.generateThumb,
     isVisible: () => visible,
@@ -474,7 +476,7 @@ describe('On Deck HTML panel controller (P-01 ~ P-22)', () => {
     assert.deepEqual(nonLocaleSetCalls(mounted.host), [])
     assert.equal(mounted.host.data().storage.drafts, undefined)
     assert.equal(mounted.host.data().storage.compose, undefined)
-    assert.deepEqual(mounted.host.data().storage.uiLocale, { v: 1, locale: 'zh-CN' })
+    assert.deepEqual(mounted.host.data().storage.uiLocale, { v: 2, locale: 'zh-CN' })
 
     await mounted.unmount()
   })
@@ -1785,43 +1787,79 @@ describe('On Deck v0.2 controller (P2-01 ~ P2-05 & inbox merge)', () => {
     await mounted.unmount()
   })
 
-  test('P2-05: uiLocale writes on first mount, skips when unchanged, updates on locale change, repairs corrupt value, and ignores write failures', async () => {
+  test('P2-05: uiLocale v2 writes on first mount, skips when unchanged, updates on locale change, upgrades v1, repairs corrupt value, skips when localeFromHello=false, and ignores write failures', async () => {
     const host = mockHost({ capabilities: ['storage:own'], storage: {} })
 
-    const m1 = await mountController({ host, locale: 'en', requests: { shown: { ok: true } } })
-    assert.deepEqual(host.data().storage.uiLocale, { v: 1, locale: 'en' })
+    const m1 = await mountController({ host, locale: 'en', localeFromHello: true, requests: { shown: { ok: true } } })
+    assert.deepEqual(host.data().storage.uiLocale, { v: 2, locale: 'en' })
     assert.equal(
       (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
       1
     )
     await m1.unmount()
 
-    const m2 = await mountController({ host, locale: 'en', requests: { shown: { ok: true } } })
+    const m2 = await mountController({ host, locale: 'en', localeFromHello: true, requests: { shown: { ok: true } } })
     assert.equal(
       (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
       1
     )
     await m2.unmount()
 
-    const m3 = await mountController({ host, locale: 'zh-CN', requests: { shown: { ok: true } } })
-    assert.deepEqual(host.data().storage.uiLocale, { v: 1, locale: 'zh-CN' })
+    const m3 = await mountController({ host, locale: 'zh-CN', localeFromHello: true, requests: { shown: { ok: true } } })
+    assert.deepEqual(host.data().storage.uiLocale, { v: 2, locale: 'zh-CN' })
     assert.equal(
       (host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
       2
     )
     await m3.unmount()
 
+    // Upgrades legacy v1 { v: 1, locale: 'zh-CN' } -> { v: 2, locale: 'en' } when hello reports en
+    const legacy = await mountController({
+      storage: { uiLocale: { v: 1, locale: 'zh-CN' } as unknown as JsonValue },
+      locale: 'en',
+      localeFromHello: true,
+      requests: { shown: { ok: true } }
+    })
+    assert.deepEqual(legacy.host.data().storage.uiLocale, { v: 2, locale: 'en' })
+    await legacy.unmount()
+
+    // Also upgrades legacy v1 { v: 1, locale: 'en' } -> { v: 2, locale: 'en' }
+    const legacySame = await mountController({
+      storage: { uiLocale: { v: 1, locale: 'en' } as unknown as JsonValue },
+      locale: 'en',
+      localeFromHello: true,
+      requests: { shown: { ok: true } }
+    })
+    assert.deepEqual(legacySame.host.data().storage.uiLocale, { v: 2, locale: 'en' })
+    await legacySame.unmount()
+
+    // When localeFromHello is false (hello timed out), NEVER write uiLocale
+    const noHello = await mountController({
+      storage: {},
+      locale: 'en',
+      localeFromHello: false,
+      requests: { shown: { ok: true } }
+    })
+    assert.equal(noHello.host.data().storage.uiLocale, undefined)
+    assert.equal(
+      (noHello.host.callsOf('storage.set') as { key: string }[]).filter((c) => c.key === 'uiLocale').length,
+      0
+    )
+    await noHello.unmount()
+
     const corrupt = await mountController({
       storage: { uiLocale: { v: 9 } as unknown as JsonValue },
       locale: 'en',
+      localeFromHello: true,
       requests: { shown: { ok: true } }
     })
-    assert.deepEqual(corrupt.host.data().storage.uiLocale, { v: 1, locale: 'en' })
+    assert.deepEqual(corrupt.host.data().storage.uiLocale, { v: 2, locale: 'en' })
     await corrupt.unmount()
 
     const fail = await mountController({
       storage: { drafts: makeDraftsStorage([makeDraft('d-1', '正常显示草稿', NOW - MIN)]) },
       locale: 'en',
+      localeFromHello: true,
       requests: { shown: { ok: true } },
       results: {
         'storage.set': (params: { key: string }) => {
@@ -1846,7 +1884,7 @@ describe('On Deck v0.2 controller (P2-01 ~ P2-05 & inbox merge)', () => {
     const fail = await mountController({
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '已有草稿', NOW - 10 * MIN)]),
-        uiLocale: { v: 1, locale: 'zh-CN' },
+        uiLocale: { v: 2, locale: 'zh-CN' },
         [key1]: { v: 1, op: 'park', id: 'w-1', text: '第一条待重试', at: NOW }
       },
       requests: { shown: { ok: true } },
@@ -1902,7 +1940,7 @@ describe('On Deck v0.2 controller (P2-01 ~ P2-05 & inbox merge)', () => {
       capabilities: ['storage:own'],
       storage: {
         drafts: makeDraftsStorage([makeDraft('d-0', '基础草稿', NOW - 10 * MIN)]),
-        uiLocale: { v: 1, locale: 'zh-CN' }
+        uiLocale: { v: 2, locale: 'zh-CN' }
       },
       results: {
         'storage.keys': async () => {
@@ -1973,7 +2011,7 @@ describe('On Deck v0.2 controller (P2-01 ~ P2-05 & inbox merge)', () => {
           makeDraft('d-1', '第一条', NOW - 5 * MIN),
           makeDraft('d-2', '第二条原文', NOW - 10 * MIN)
         ]),
-        uiLocale: { v: 1, locale: 'zh-CN' }
+        uiLocale: { v: 2, locale: 'zh-CN' }
       }
     })
 
@@ -2050,7 +2088,7 @@ describe('On Deck v0.2 controller (P2-01 ~ P2-05 & inbox merge)', () => {
           makeDraft('d-2', '未复制二', NOW - 20 * MIN),
           makeDraft('d-3', '已复制三', NOW - 30 * MIN, NOW - 3 * MIN)
         ]),
-        uiLocale: { v: 1, locale: 'zh-CN' }
+        uiLocale: { v: 2, locale: 'zh-CN' }
       }
     })
 

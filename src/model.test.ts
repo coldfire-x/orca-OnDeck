@@ -19,6 +19,7 @@ import {
   MAX_IMAGE_BYTES,
   MAX_THUMB_BYTES,
   OPEN_MISS_MS,
+  PANEL_HELLO_TIMEOUT_MS,
   PANEL_SHOWN_WAIT_MS,
   PREVIEW_MAX_CHARS,
   PREVIEW_MAX_LINES,
@@ -37,6 +38,7 @@ import {
   STORAGE_KEY_DRAFTS,
   STORAGE_KEY_UI_LOCALE,
   TOOLTIP_PREVIEW_CHARS,
+  UI_LOCALE_VERSION,
   applyInbox,
   canPark,
   checkImageAddLimits,
@@ -83,6 +85,7 @@ import {
   nextCopyStepIndex,
   nextUniqueBackupKey,
   normalizeParkText,
+  normalizeUiLocale,
   parkDraft,
   parseCompose,
   parseDrafts,
@@ -797,6 +800,8 @@ describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
     assert.equal(RESULT_MS_WARN, 6000)
     assert.equal(OPEN_MISS_MS, 5000)
     assert.equal(PANEL_SHOWN_WAIT_MS, 1500)
+    assert.equal(PANEL_HELLO_TIMEOUT_MS, 3000)
+    assert.equal(UI_LOCALE_VERSION, 2)
 
     assert.equal(isInboxKey('inbox.1000-d1'), true)
     assert.equal(isInboxKey('inbox.'), true)
@@ -804,17 +809,48 @@ describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
     assert.equal(isInboxKey('my.inbox.1'), false)
     assert.equal(makeInboxKey(1700000000123.9, 'p-1'), 'inbox.1700000000123-p-1')
 
-    // parseUiLocale
-    assert.deepEqual(parseUiLocale(undefined), { status: 'empty', data: { v: 1, locale: '' } })
+    // normalizeUiLocale
+    assert.equal(normalizeUiLocale('zh'), 'zh-CN')
+    assert.equal(normalizeUiLocale('zh-CN'), 'zh-CN')
+    assert.equal(normalizeUiLocale('ZH-Hant-TW'), 'zh-CN')
+    assert.equal(normalizeUiLocale(' zh_CN '), 'zh-CN')
+    assert.equal(normalizeUiLocale('en'), 'en')
+    assert.equal(normalizeUiLocale('en-US'), 'en')
+    assert.equal(normalizeUiLocale('ja-JP'), 'en')
+    assert.equal(normalizeUiLocale(''), 'en')
+    assert.equal(normalizeUiLocale(undefined), 'en')
+    assert.equal(normalizeUiLocale(null), 'en')
+
+    // parseUiLocale (v2 only; v1 treated as absent/empty, never corrupt)
+    assert.deepEqual(parseUiLocale(undefined), { status: 'empty', data: { v: 2, locale: 'en' } })
+    assert.deepEqual(parseUiLocale(null), { status: 'empty', data: { v: 2, locale: 'en' } })
     assert.deepEqual(parseUiLocale({ v: 1, locale: 'zh-CN' }), {
-      status: 'ok',
-      data: { v: 1, locale: 'zh-CN' }
+      status: 'empty',
+      data: { v: 2, locale: 'en' }
     })
     assert.deepEqual(parseUiLocale({ v: 1, locale: 'en' }), {
-      status: 'ok',
-      data: { v: 1, locale: 'en' }
+      status: 'empty',
+      data: { v: 2, locale: 'en' }
     })
-    for (const bad of [null, 'x', 42, [], { v: 9, locale: 'en' }, { v: 1 }, { v: 1, locale: '' }, { v: 1, locale: '  ' }]) {
+    assert.deepEqual(parseUiLocale({ v: 2, locale: 'zh-CN' }), {
+      status: 'ok',
+      data: { v: 2, locale: 'zh-CN' }
+    })
+    assert.deepEqual(parseUiLocale({ v: 2, locale: 'en' }), {
+      status: 'ok',
+      data: { v: 2, locale: 'en' }
+    })
+    for (const bad of [
+      'x',
+      42,
+      [],
+      { v: 9, locale: 'en' },
+      { v: 3, locale: 'en' },
+      { v: 2 },
+      { v: 2, locale: '' },
+      { v: 2, locale: '  ' },
+      { v: 2, locale: 'en-US' }
+    ]) {
       const res = parseUiLocale(bad)
       assert.equal(res.status, 'corrupt', `expected corrupt uiLocale for ${JSON.stringify(bad)}`)
     }

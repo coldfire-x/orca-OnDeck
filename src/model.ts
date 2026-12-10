@@ -3,6 +3,8 @@ export const STORAGE_KEY_DRAFTS = 'drafts' as const
 export const STORAGE_KEY_UI_LOCALE = 'uiLocale' as const
 export const INBOX_KEY_PREFIX = 'inbox.' as const
 export const SCHEMA_VERSION = 1 as const
+export const UI_LOCALE_VERSION = 2 as const
+export const PANEL_HELLO_TIMEOUT_MS = 3000
 export const MAX_DRAFT_LENGTH = 5000
 export const MAX_CLIPBOARD_BYTES = 1048576
 export const MAX_DELETED_ITEMS = 20
@@ -176,9 +178,18 @@ export interface DraftsData {
   deleted: DeletedDraftItem[]
 }
 
+export type UiLocaleCode = 'zh-CN' | 'en'
+
 export interface UiLocaleData {
-  v: 1
-  locale: string
+  v: 2
+  locale: UiLocaleCode
+}
+
+export function normalizeUiLocale(locale?: string | null): UiLocaleCode {
+  if (typeof locale === 'string' && locale.trim().toLowerCase().startsWith('zh')) {
+    return 'zh-CN'
+  }
+  return 'en'
 }
 
 export interface InboxParkOp {
@@ -599,25 +610,28 @@ export function parseDrafts(raw: unknown): ParseResult<DraftsData> {
 }
 
 /**
- * Validates raw storage data for `uiLocale`.
- * - `undefined` => `{ status: 'empty', data: { v: 1, locale: '' } }`.
- * - `{ v: 1, locale }` with non-empty string `locale` => `{ status: 'ok', data }`.
+ * Validates raw storage data for `uiLocale` (schema v2).
+ * - `undefined`, `null`, or legacy `{ v: 1, ... }` => `{ status: 'empty', data: { v: 2, locale: 'en' } }`
+ *   (v0.3.0/v0.3.1 v1 entries are treated as absent without error or backup).
+ * - `{ v: 2, locale: 'zh-CN' | 'en' }` => `{ status: 'ok', data }`.
  * - Any other value => `{ status: 'corrupt', raw, fallback }`.
  */
 export function parseUiLocale(raw: unknown): ParseResult<UiLocaleData> {
-  if (raw === undefined) {
-    return { status: 'empty', data: { v: SCHEMA_VERSION, locale: '' } }
+  if (raw === undefined || raw === null) {
+    return { status: 'empty', data: { v: UI_LOCALE_VERSION, locale: 'en' } }
+  }
+  if (isPlainRecord(raw) && raw.v === 1) {
+    return { status: 'empty', data: { v: UI_LOCALE_VERSION, locale: 'en' } }
   }
   if (
     isPlainRecord(raw) &&
-    raw.v === SCHEMA_VERSION &&
-    typeof raw.locale === 'string' &&
-    raw.locale.trim().length > 0
+    raw.v === UI_LOCALE_VERSION &&
+    (raw.locale === 'zh-CN' || raw.locale === 'en')
   ) {
     return {
       status: 'ok',
       data: {
-        v: SCHEMA_VERSION,
+        v: UI_LOCALE_VERSION,
         locale: raw.locale
       }
     }
@@ -625,7 +639,7 @@ export function parseUiLocale(raw: unknown): ParseResult<UiLocaleData> {
   return {
     status: 'corrupt',
     raw,
-    fallback: { v: SCHEMA_VERSION, locale: '' }
+    fallback: { v: UI_LOCALE_VERSION, locale: 'en' }
   }
 }
 

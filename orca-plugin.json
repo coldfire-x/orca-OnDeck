@@ -24,7 +24,7 @@
     "commands": [
       {
         "id": "ondeck.open",
-        "title": "On Deck: 打开"
+        "title": "On Deck: Open"
       },
       {
         "id": "ondeck.parkClipboard",
