@@ -714,6 +714,9 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
           resolve(result)
         }
 
+        const env: Record<string, string | undefined> = { ...deps.getEnv() }
+        delete env.ON_DECK_TEST_PASTEBOARD
+
         try {
           deps.execFile(
             OSASCRIPT_PATH,
@@ -721,7 +724,8 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
             {
               timeout: OSASCRIPT_TIMEOUT_MS,
               maxBuffer: OSASCRIPT_MAX_BUFFER_BYTES,
-              encoding: 'utf8'
+              encoding: 'utf8',
+              env
             },
             (error, stdout, stderr) => {
               if (error) {

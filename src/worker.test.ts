@@ -3382,16 +3382,82 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
     assert.equal(joined.includes(imgPath), false)
     assert.equal(joined.includes(imgId), false)
 
-    // Production worker NEVER sets ON_DECK_TEST_PASTEBOARD or alters the 4-arg osascript contract
+    // Production worker NEVER passes ON_DECK_TEST_PASTEBOARD or alters the 4-arg osascript contract
     assert.equal(double.calls.length, 7)
     for (const call of double.calls) {
       assert.equal(call.file, OSASCRIPT_PATH)
       assert.deepEqual(call.args, ['-l', 'JavaScript', expectedWriteScript, imgPath])
-      assert.equal(call.options.env, undefined)
+      assert.equal(typeof call.options.env, 'object')
+      assert.notEqual(call.options.env, null)
+      assert.equal('ON_DECK_TEST_PASTEBOARD' in call.options.env!, false)
     }
 
     allWorkerAudits.push({
       name: 'Z-02',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
+  })
+
+  test('Z-02b: worker imageCopy strips ON_DECK_TEST_PASTEBOARD from osascript env while preserving PATH/HOME/LANG', async () => {
+    const expectedWriteScript = path.join(resolveDefaultScriptsDir(), CLIP_WRITE_SCRIPT)
+    const pngBytes = makeTestPng(2048, 320, 240, 0x5c)
+    const sourceEnv: Record<string, string | undefined> = {
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/tester',
+      LANG: 'en_US.UTF-8',
+      ON_DECK_TEST_PASTEBOARD: 'com.ondeck.test.should-not-pass'
+    }
+
+    const double = createExecDouble([{ kind: 'ok', stdout: JSON.stringify({ ok: true }) }])
+    const host = mockHost({ capabilities: ['storage:own'] })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH,
+        getEnv: () => sourceEnv
+      }),
+      { host }
+    )
+
+    const upRes = await worker.request('imageWrite', {
+      uploadId: 'z02b-up',
+      seq: 0,
+      dataB64: pngBytes.toString('base64'),
+      last: true,
+      w: 320,
+      h: 240
+    })
+    assert.equal(upRes.ok, true)
+    if (!upRes.ok || !upRes.image) assert.fail('expected upload ok')
+    const imgId = upRes.image.id
+    const imgPath = path.join(currentTestImagesDir, `${imgId}.png`)
+
+    const copyRes = await worker.request('imageCopy', { id: imgId })
+    assert.deepEqual(copyRes, { ok: true })
+    assert.equal(double.calls.length, 1)
+
+    const call = double.calls[0]
+    assert.equal(call.file, OSASCRIPT_PATH)
+    assert.deepEqual(call.args, ['-l', 'JavaScript', expectedWriteScript, imgPath])
+    assert.equal(call.options.timeout, OSASCRIPT_TIMEOUT_MS)
+    assert.equal(call.options.maxBuffer, OSASCRIPT_MAX_BUFFER_BYTES)
+    assert.equal(call.options.encoding, 'utf8')
+    assert.equal(typeof call.options.env, 'object')
+    assert.notEqual(call.options.env, null)
+    assert.equal('ON_DECK_TEST_PASTEBOARD' in call.options.env!, false)
+    assert.equal(call.options.env?.ON_DECK_TEST_PASTEBOARD, undefined)
+    assert.equal(call.options.env?.PATH, '/usr/bin:/bin')
+    assert.equal(call.options.env?.HOME, '/Users/tester')
+    assert.equal(call.options.env?.LANG, 'en_US.UTF-8')
+    // Must not mutate the source env object returned by deps.getEnv()
+    assert.equal(sourceEnv.ON_DECK_TEST_PASTEBOARD, 'com.ondeck.test.should-not-pass')
+
+    allWorkerAudits.push({
+      name: 'Z-02b',
       host,
       externalSetKeys: [],
       logs: [...worker.logs],
@@ -3496,6 +3562,9 @@ describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, stric
         assert.equal(call.args[3].includes('Application Support/On Deck'), false)
         assert.equal(call.options.timeout, OSASCRIPT_TIMEOUT_MS)
         assert.equal(call.options.maxBuffer, OSASCRIPT_MAX_BUFFER_BYTES)
+        assert.equal(typeof call.options.env, 'object')
+        assert.notEqual(call.options.env, null)
+        assert.equal('ON_DECK_TEST_PASTEBOARD' in call.options.env!, false)
       }
     }
     assert.ok(seenBinaries.has(PBCOPY_PATH), 'expected pbcopy to be exercised')
