@@ -4,22 +4,31 @@ import {
   canPark,
   countCopied,
   countParked,
+  formatImageSize,
   getDraftPreviewLabel,
   getFirstLinePreview,
   type DeletedDraftItem,
+  type DraftImage,
   type DraftItem
 } from '../model'
 import {
+  computeThumbLayout,
+  getCopyButtonStateForItem,
+  renderCardNoticeText,
   renderNoticeText,
+  type CardNoticeState,
+  type CopyButtonState,
   type EditSaveErrorReason,
+  type IncomingImageFile,
   type PanelController,
   type PanelState
 } from './controller'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 const MAX_EDITOR_HEIGHT_PX = 300
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp)$/i
 
-type IconKind = 'park' | 'copy' | 'trash' | 'chevron'
+type IconKind = 'park' | 'copy' | 'trash' | 'chevron' | 'save'
 
 function createSvgIcon(kind: IconKind): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg')
@@ -55,9 +64,88 @@ function createSvgIcon(kind: IconKind): SVGSVGElement {
     addPath('M19 6l-1 14H6L5 6')
   } else if (kind === 'chevron') {
     addPath('m9 18 6-6-6-6')
+  } else if (kind === 'save') {
+    addPath('M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4')
+    addPath('m7 10 5 5 5-5')
+    addPath('M12 15V3')
   }
 
   return svg
+}
+
+function isSafeImageSrc(url: string | null | undefined): url is string {
+  return typeof url === 'string' && (url.startsWith('data:') || url.startsWith('blob:'))
+}
+
+function isImageFileCandidate(file: File): boolean {
+  if (typeof file.type === 'string' && file.type.startsWith('image/')) {
+    return true
+  }
+  return typeof file.name === 'string' && IMAGE_EXT_RE.test(file.name)
+}
+
+function extractImageFiles(dt: DataTransfer | null): File[] {
+  if (!dt) return []
+  const result: File[] = []
+  if (dt.files && dt.files.length > 0) {
+    for (let i = 0; i < dt.files.length; i += 1) {
+      const file = dt.files[i]
+      if (file && isImageFileCandidate(file)) {
+        result.push(file)
+      }
+    }
+  }
+  if (result.length === 0 && dt.items && dt.items.length > 0) {
+    for (let i = 0; i < dt.items.length; i += 1) {
+      const item = dt.items[i]
+      if (item && item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile()
+        if (file) {
+          result.push(file)
+        }
+      }
+    }
+  }
+  return result
+}
+
+async function readIncomingImageFile(file: File): Promise<IncomingImageFile> {
+  const buffer = await file.arrayBuffer()
+  const bytes = new Uint8Array(buffer)
+  let w = 1
+  let h = 1
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file)
+      try {
+        if (bitmap.width > 0 && bitmap.height > 0) {
+          w = bitmap.width
+          h = bitmap.height
+        }
+      } finally {
+        bitmap.close()
+      }
+    } catch {
+      // Worker still sniffs magic bytes and parses PNG/GIF headers or rejects bad_image.
+    }
+  }
+  return {
+    bytes,
+    mime: file.type || 'application/octet-stream',
+    w,
+    h
+  }
+}
+
+function hasDraggedFiles(dt: DataTransfer | null): boolean {
+  if (!dt) return false
+  if (dt.files && dt.files.length > 0) return true
+  if (dt.types) {
+    for (let i = 0; i < dt.types.length; i += 1) {
+      if (dt.types[i] === 'Files') return true
+    }
+  }
+  return false
 }
 
 function autoSizeTextarea(textarea: HTMLTextAreaElement, maxHeight = MAX_EDITOR_HEIGHT_PX): void {
@@ -120,6 +208,7 @@ function getDeletedPreviewText(del: DeletedDraftItem, locale: string, msg: Messa
 
 function createButton(options: {
   label?: string
+  shortLabel?: string
   icon?: IconKind
   className: string
   title?: string
@@ -142,11 +231,78 @@ function createButton(options: {
     span.textContent = options.label
     btn.appendChild(span)
   }
+  if (options.shortLabel !== undefined) {
+    const shortSpan = document.createElement('span')
+    shortSpan.className = 'btn-short-label'
+    shortSpan.textContent = options.shortLabel
+    shortSpan.hidden = options.shortLabel.length === 0
+    btn.appendChild(shortSpan)
+  }
   btn.addEventListener('click', options.onClick)
   return btn
 }
 
-interface EditCardRefs {
+function updateCopyButton(btn: HTMLButtonElement, copyState: CopyButtonState): void {
+  const labelEl = btn.querySelector('.btn-label') as HTMLSpanElement | null
+  if (labelEl) {
+    labelEl.textContent = copyState.label
+  }
+  const shortEl = btn.querySelector('.btn-short-label') as HTMLSpanElement | null
+  if (shortEl) {
+    shortEl.textContent = copyState.shortLabel
+    shortEl.hidden = copyState.shortLabel.length === 0
+  }
+  btn.title = copyState.label
+  btn.setAttribute('aria-label', copyState.label)
+}
+
+function buildCardNoticeCallout(
+  notice: CardNoticeState,
+  msg: Messages,
+  onSaveAs: (imageId: string) => void,
+  testIdPrefix: string
+): HTMLElement {
+  const wrap = document.createElement('div')
+  wrap.className = 'card-callout-wrap'
+
+  const callout = document.createElement('div')
+  callout.className =
+    notice.tone === 'danger'
+      ? 'callout is-danger'
+      : notice.tone === 'warning'
+        ? 'callout is-warning'
+        : 'callout'
+  callout.dataset.testid = `${testIdPrefix}-notice`
+  callout.setAttribute('role', notice.tone === 'neutral' ? 'status' : 'alert')
+
+  const textEl = document.createElement('div')
+  textEl.className = 'callout-text'
+  textEl.textContent = renderCardNoticeText(notice, msg)
+  callout.appendChild(textEl)
+
+  if (notice.kind === 'copyImageFailed') {
+    const row = document.createElement('div')
+    row.className = 'row row-wrap'
+    const saveBtn = createButton({
+      label: msg.saveAsButton,
+      icon: 'save',
+      className: 'btn btn-xs',
+      testId: `${testIdPrefix}-save-as`,
+      onClick: (event) => {
+        event.stopPropagation()
+        onSaveAs(notice.imageId)
+      }
+    })
+    saveBtn.dataset.cardAction = 'true'
+    row.appendChild(saveBtn)
+    callout.appendChild(row)
+  }
+
+  wrap.appendChild(callout)
+  return wrap
+}
+
+interface EditCardParts {
   root: HTMLElement
   textarea: HTMLTextAreaElement
   statusEl: HTMLSpanElement
@@ -156,6 +312,7 @@ interface EditCardRefs {
   copyBtn: HTMLButtonElement
   doneBtn: HTMLButtonElement
   thumbsSlot: HTMLDivElement
+  noticeSlot: HTMLDivElement
 }
 
 export interface PanelView {
@@ -166,9 +323,186 @@ export interface PanelView {
 export function createPanelView(root: HTMLElement, controller: PanelController): PanelView {
   let latestState = controller.getState()
   let pendingCursor: { id: string; offset: number | null } | null = null
-  let activeEditCard: { id: string; refs: EditCardRefs } | null = null
+  let activeEditCard: { id: string; parts: EditCardParts } | null = null
 
   root.replaceChildren()
+
+  const attachDropZone = (
+    element: HTMLElement,
+    onImageFiles: (files: File[]) => void
+  ): void => {
+    let dragDepth = 0
+    element.addEventListener('dragenter', (event) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return
+      event.preventDefault()
+      dragDepth += 1
+      element.classList.add('is-drop-target')
+    })
+    element.addEventListener('dragover', (event) => {
+      if (!hasDraggedFiles(event.dataTransfer)) return
+      event.preventDefault()
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = 'copy'
+      }
+      element.classList.add('is-drop-target')
+    })
+    element.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1)
+      if (dragDepth === 0) {
+        element.classList.remove('is-drop-target')
+      }
+    })
+    element.addEventListener('drop', (event) => {
+      event.preventDefault()
+      dragDepth = 0
+      element.classList.remove('is-drop-target')
+      const imageFiles = extractImageFiles(event.dataTransfer)
+      if (imageFiles.length > 0) {
+        onImageFiles(imageFiles)
+      }
+    })
+  }
+
+  const handleIncomingFiles = (target: 'composer' | string, files: File[]): void => {
+    if (files.length === 0) return
+    void Promise.all(files.map(readIncomingImageFile)).then((incoming) => {
+      if (target === 'composer') {
+        void controller.addImagesToComposer(incoming)
+      } else {
+        void controller.addImagesToDraft(target, incoming)
+      }
+    })
+  }
+
+  const renderThumbsIntoSlot = (
+    slot: HTMLElement,
+    options: {
+      target: 'composer' | string
+      text: string
+      images: readonly DraftImage[]
+      mode: 'view' | 'edit'
+      uploadingCount: number
+      state: PanelState
+      msg: Messages
+    }
+  ): void => {
+    const { target, text, images, mode, uploadingCount, state, msg } = options
+    if (images.length === 0 && uploadingCount === 0) {
+      slot.replaceChildren()
+      return
+    }
+
+    const layoutInfo =
+      uploadingCount > 0 && mode === 'view'
+        ? {
+            layout: 'grid' as const,
+            visible: images.slice(0, 3),
+            overflowCount: Math.max(0, images.length - 3)
+          }
+        : computeThumbLayout({ text, images }, mode)
+
+    const container = document.createElement('div')
+    container.className = layoutInfo.layout === 'solo' ? 'thumbs-solo' : 'thumbs-grid'
+    container.dataset.testid = `thumbs-${target}`
+    container.dataset.layout = layoutInfo.layout
+
+    for (let i = 0; i < layoutInfo.visible.length; i += 1) {
+      const img = layoutInfo.visible[i]
+      const asset = state.imageAssets[img.id]
+      if (asset === undefined) {
+        void controller.loadThumb(img.id)
+      }
+
+      const tile = document.createElement('div')
+      tile.className =
+        layoutInfo.layout === 'solo' ? 'thumb-tile is-solo' : 'thumb-tile'
+      tile.tabIndex = 0
+      tile.setAttribute('role', 'button')
+      tile.title = `${img.w}×${img.h} · ${formatImageSize(img.bytes)}`
+      tile.setAttribute('aria-label', `${msg.imageCounter(i + 1, images.length)} (${tile.title})`)
+      tile.dataset.testid = `thumb-${target}-${img.id}`
+      tile.dataset.cardAction = 'true'
+
+      const openThisImage = (event: Event) => {
+        event.stopPropagation()
+        void controller.openViewer(target, i)
+      }
+      tile.addEventListener('click', openThisImage)
+      tile.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          openThisImage(event)
+        }
+      })
+
+      if (asset?.status === 'missing') {
+        tile.classList.add('is-missing')
+        const missingLabel = document.createElement('span')
+        missingLabel.className = 'thumb-missing-text'
+        missingLabel.dataset.testid = `thumb-missing-${img.id}`
+        missingLabel.textContent = msg.missingImage
+        tile.appendChild(missingLabel)
+      } else if (asset?.status === 'ready' && isSafeImageSrc(asset.thumbUrl)) {
+        const imgEl = document.createElement('img')
+        imgEl.src = asset.thumbUrl
+        imgEl.alt = msg.imageCounter(i + 1, images.length)
+        imgEl.draggable = false
+        tile.appendChild(imgEl)
+      } else {
+        const sk = document.createElement('div')
+        sk.className = 'thumb-skeleton skeleton'
+        sk.setAttribute('aria-hidden', 'true')
+        tile.appendChild(sk)
+      }
+
+      if (mode === 'edit') {
+        const removeBtn = document.createElement('button')
+        removeBtn.type = 'button'
+        removeBtn.className = 'thumb-remove'
+        removeBtn.textContent = '✕'
+        removeBtn.title = msg.removeImageLabel
+        removeBtn.setAttribute('aria-label', msg.removeImageLabel)
+        removeBtn.dataset.testid = `remove-image-${img.id}`
+        removeBtn.dataset.cardAction = 'true'
+        removeBtn.addEventListener('click', (event) => {
+          event.stopPropagation()
+          if (target === 'composer') {
+            void controller.removeComposerImage(img.id)
+          } else {
+            void controller.removeDraftImage(target, img.id)
+          }
+        })
+        tile.appendChild(removeBtn)
+      }
+
+      container.appendChild(tile)
+    }
+
+    if (layoutInfo.overflowCount > 0) {
+      const moreTile = document.createElement('button')
+      moreTile.type = 'button'
+      moreTile.className = 'thumb-tile thumb-more'
+      moreTile.dataset.testid = `thumb-more-${target}`
+      moreTile.dataset.cardAction = 'true'
+      moreTile.textContent = `+${layoutInfo.overflowCount}`
+      moreTile.title = msg.imageCounter(layoutInfo.visible.length + 1, images.length)
+      moreTile.addEventListener('click', (event) => {
+        event.stopPropagation()
+        void controller.openViewer(target, layoutInfo.visible.length)
+      })
+      container.appendChild(moreTile)
+    }
+
+    for (let u = 0; u < uploadingCount; u += 1) {
+      const placeholder = document.createElement('div')
+      placeholder.className = 'thumb-tile thumb-uploading skeleton'
+      placeholder.dataset.testid = `upload-placeholder-${target}`
+      placeholder.setAttribute('aria-hidden', 'true')
+      container.appendChild(placeholder)
+    }
+
+    slot.replaceChildren(container)
+  }
 
   // 1. Persistent top composer (never recreated during typing to preserve focus & IME)
   const composerBox = document.createElement('section')
@@ -191,10 +525,23 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
   composerTextarea.addEventListener('blur', () => {
     composerBox.classList.remove('is-focused')
   })
+  composerTextarea.addEventListener('paste', (event) => {
+    const imageFiles = extractImageFiles(event.clipboardData)
+    if (imageFiles.length > 0) {
+      event.preventDefault()
+      handleIncomingFiles('composer', imageFiles)
+    }
+  })
+  attachDropZone(composerBox, (imageFiles) => {
+    handleIncomingFiles('composer', imageFiles)
+  })
 
   const composerThumbsSlot = document.createElement('div')
   composerThumbsSlot.className = 'thumbs-slot'
   composerThumbsSlot.dataset.slot = 'composer-thumbs'
+
+  const composerNoticeSlot = document.createElement('div')
+  composerNoticeSlot.className = 'notice-slot'
 
   const composerFoot = document.createElement('div')
   composerFoot.className = 'composer-foot'
@@ -242,9 +589,15 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
   composerErrorCallout.appendChild(composerErrorRow)
   composerErrorWrap.appendChild(composerErrorCallout)
 
-  composerBox.append(composerTextarea, composerThumbsSlot, composerFoot, composerErrorWrap)
+  composerBox.append(
+    composerTextarea,
+    composerThumbsSlot,
+    composerNoticeSlot,
+    composerFoot,
+    composerErrorWrap
+  )
 
-  // 2. Dynamic body container & reserved W5 viewer overlay slot
+  // 2. Dynamic body container & Lightbox viewer overlay slot
   const bodyEl = document.createElement('div')
   bodyEl.className = 'panel-body'
 
@@ -270,6 +623,7 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
 
   // Outside click collapses active edit card (21 V5 §1, H-03)
   const onDocumentClick = (event: MouseEvent): void => {
+    if (latestState.viewer !== null) return
     const editingId = latestState.editingId
     if (editingId === null) return
     const target = event.target as HTMLElement | null
@@ -282,7 +636,23 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
   }
   document.addEventListener('click', onDocumentClick)
 
-  function createEditCard(item: DraftItem, msg: Messages): EditCardRefs {
+  // Keyboard navigation in lightbox viewer (Esc closes, Left/Right navigates)
+  const onDocumentKeyDown = (event: KeyboardEvent): void => {
+    if (latestState.viewer === null) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      controller.closeViewer()
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      void controller.viewerPrev()
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      void controller.viewerNext()
+    }
+  }
+  document.addEventListener('keydown', onDocumentKeyDown)
+
+  function createEditCard(item: DraftItem, state: PanelState, msg: Messages): EditCardParts {
     const card = document.createElement('article')
     card.className = 'card is-editing'
     card.dataset.cardId = item.id
@@ -301,10 +671,23 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
       autoSizeTextarea(textarea)
       controller.onEditChange(item.id, textarea.value)
     })
+    textarea.addEventListener('paste', (event) => {
+      const imageFiles = extractImageFiles(event.clipboardData)
+      if (imageFiles.length > 0) {
+        event.preventDefault()
+        handleIncomingFiles(item.id, imageFiles)
+      }
+    })
+    attachDropZone(card, (imageFiles) => {
+      handleIncomingFiles(item.id, imageFiles)
+    })
 
     const thumbsSlot = document.createElement('div')
     thumbsSlot.className = 'thumbs-slot'
     thumbsSlot.dataset.slot = 'card-thumbs'
+
+    const noticeSlotEl = document.createElement('div')
+    noticeSlotEl.className = 'notice-slot'
 
     const errorWrap = document.createElement('div')
     errorWrap.className = 'card-callout-wrap'
@@ -341,14 +724,16 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     const actions = document.createElement('div')
     actions.className = 'card-foot-actions'
 
+    const copyState = getCopyButtonStateForItem(item, state.copyStepByDraftId[item.id] ?? 0, msg)
     const copyBtn = createButton({
-      label: msg.copyButton,
+      label: copyState.label,
+      shortLabel: copyState.shortLabel,
       icon: 'copy',
       className: 'btn btn-copy',
-      title: msg.copyButton,
+      title: copyState.label,
       testId: `copy-button-${item.id}`,
       onClick: () => {
-        void controller.copyDraft(item.id)
+        void controller.copyNextStep(item.id)
       }
     })
     copyBtn.dataset.cardAction = 'true'
@@ -365,7 +750,7 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
 
     actions.append(copyBtn, doneBtn)
     foot.append(statusEl, actions)
-    card.append(textarea, thumbsSlot, errorWrap, foot)
+    card.append(textarea, thumbsSlot, noticeSlotEl, errorWrap, foot)
 
     return {
       root: card,
@@ -376,22 +761,50 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
       retryBtn,
       copyBtn,
       doneBtn,
-      thumbsSlot
+      thumbsSlot,
+      noticeSlot: noticeSlotEl
     }
   }
 
   function updateEditCard(
-    refs: EditCardRefs,
+    parts: EditCardParts,
     item: DraftItem,
+    state: PanelState,
     editSaveState: PanelState['editSaveState'],
     errorReason: EditSaveErrorReason | null,
     msg: Messages
   ): void {
-    refs.root.classList.toggle('is-error', editSaveState === 'error')
-    refs.textarea.placeholder = msg.editPlaceholderV5
-    refs.textarea.setAttribute('aria-label', msg.draftContentLabel)
-    if (refs.textarea.value !== item.text) {
-      refs.textarea.value = item.text
+    parts.root.classList.toggle('is-error', editSaveState === 'error')
+    parts.textarea.placeholder = msg.editPlaceholderV5
+    parts.textarea.setAttribute('aria-label', msg.draftContentLabel)
+    if (parts.textarea.value !== item.text) {
+      parts.textarea.value = item.text
+    }
+
+    renderThumbsIntoSlot(parts.thumbsSlot, {
+      target: item.id,
+      text: item.text,
+      images: item.images ?? [],
+      mode: 'edit',
+      uploadingCount: state.draftUploadingCount[item.id] ?? 0,
+      state,
+      msg
+    })
+
+    const cardNotice = state.cardNotices[item.id]
+    if (cardNotice) {
+      parts.noticeSlot.replaceChildren(
+        buildCardNoticeCallout(
+          cardNotice,
+          msg,
+          (imageId) => {
+            void controller.saveAsImage(imageId)
+          },
+          `card-${item.id}`
+        )
+      )
+    } else {
+      parts.noticeSlot.replaceChildren()
     }
 
     let statusText = ''
@@ -402,24 +815,23 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     } else if (editSaveState === 'error') {
       statusText = msg.unsaved
     }
-    refs.statusEl.textContent = statusText
-    refs.statusEl.classList.toggle('is-saved', editSaveState === 'saved')
-    refs.statusEl.classList.toggle('is-error', editSaveState === 'error')
+    parts.statusEl.textContent = statusText
+    parts.statusEl.classList.toggle('is-saved', editSaveState === 'saved')
+    parts.statusEl.classList.toggle('is-error', editSaveState === 'error')
 
     const showError = editSaveState === 'error'
-    refs.errorWrap.hidden = !showError
+    parts.errorWrap.hidden = !showError
     if (showError) {
-      refs.errorTextEl.textContent =
+      parts.errorTextEl.textContent =
         errorReason === 'budgetFull' ? msg.budgetFullEditNotice : msg.saveFailedText
-      const retryLabel = refs.retryBtn.querySelector('.btn-label')
+      const retryLabel = parts.retryBtn.querySelector('.btn-label')
       if (retryLabel) retryLabel.textContent = msg.retrySaveButton
     }
 
-    const copyLabel = refs.copyBtn.querySelector('.btn-label')
-    if (copyLabel) copyLabel.textContent = msg.copyButton
-    refs.copyBtn.title = msg.copyButton
+    const copyState = getCopyButtonStateForItem(item, state.copyStepByDraftId[item.id] ?? 0, msg)
+    updateCopyButton(parts.copyBtn, copyState)
 
-    const doneLabel = refs.doneBtn.querySelector('.btn-label')
+    const doneLabel = parts.doneBtn.querySelector('.btn-label')
     if (doneLabel) doneLabel.textContent = msg.doneButton
   }
 
@@ -488,44 +900,88 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     card.dataset.mode = 'view'
     card.dataset.testid = `draft-card-${item.id}`
 
-    const body = document.createElement('div')
-    body.className = 'card-body'
-    body.tabIndex = 0
-    body.setAttribute('role', 'button')
-    body.setAttribute('aria-label', msg.clickToEdit)
-    body.title = msg.clickToEdit
-    body.dataset.testid = `draft-body-${item.id}`
-    body.dataset.cardAction = 'true'
+    const hasText = item.text.trim().length > 0
+    const images = item.images ?? []
 
-    if (item.text.length > 0) {
+    if (hasText || images.length === 0) {
+      const body = document.createElement('div')
+      body.className = 'card-body'
+      body.tabIndex = 0
+      body.setAttribute('role', 'button')
+      body.setAttribute('aria-label', msg.clickToEdit)
+      body.title = msg.clickToEdit
+      body.dataset.testid = `draft-body-${item.id}`
+      body.dataset.cardAction = 'true'
       body.textContent = item.text
-    } else if ((item.images?.length ?? 0) > 0) {
-      body.classList.add('card-body-muted')
-      body.textContent = getDraftPreviewLabel(item, state.locale)
-    }
 
-    body.addEventListener('click', (event) => {
-      const offset = getClickTextOffset(body, event.clientX, event.clientY)
-      pendingCursor = { id: item.id, offset }
-      void controller.startEdit(item.id)
-    })
-    body.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault()
-        pendingCursor = { id: item.id, offset: null }
+      body.addEventListener('click', (event) => {
+        const offset = getClickTextOffset(body, event.clientX, event.clientY)
+        pendingCursor = { id: item.id, offset }
         void controller.startEdit(item.id)
-      }
-    })
+      })
+      body.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          pendingCursor = { id: item.id, offset: null }
+          void controller.startEdit(item.id)
+        }
+      })
+      card.appendChild(body)
+    }
 
     const thumbsSlot = document.createElement('div')
     thumbsSlot.className = 'thumbs-slot'
     thumbsSlot.dataset.slot = 'card-thumbs'
+    renderThumbsIntoSlot(thumbsSlot, {
+      target: item.id,
+      text: item.text,
+      images,
+      mode: 'view',
+      uploadingCount: state.draftUploadingCount[item.id] ?? 0,
+      state,
+      msg
+    })
+    card.appendChild(thumbsSlot)
+
+    const cardNotice = state.cardNotices[item.id]
+    if (cardNotice) {
+      card.appendChild(
+        buildCardNoticeCallout(
+          cardNotice,
+          msg,
+          (imageId) => {
+            void controller.saveAsImage(imageId)
+          },
+          `card-${item.id}`
+        )
+      )
+    }
 
     const foot = document.createElement('div')
     foot.className = 'card-foot'
 
     const metaGroup = document.createElement('div')
     metaGroup.className = 'card-foot-meta grow'
+    if (!hasText && images.length > 0) {
+      // Allow clicking meta area on image-only cards to enter edit mode (add text / remove image).
+      metaGroup.classList.add('is-clickable-edit')
+      metaGroup.tabIndex = 0
+      metaGroup.setAttribute('role', 'button')
+      metaGroup.title = msg.clickToEdit
+      metaGroup.setAttribute('aria-label', msg.clickToEdit)
+      metaGroup.dataset.cardAction = 'true'
+      metaGroup.addEventListener('click', () => {
+        pendingCursor = { id: item.id, offset: 0 }
+        void controller.startEdit(item.id)
+      })
+      metaGroup.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          pendingCursor = { id: item.id, offset: 0 }
+          void controller.startEdit(item.id)
+        }
+      })
+    }
 
     const timeEl = document.createElement('span')
     timeEl.className = 'meta-text'
@@ -543,14 +999,17 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     const actions = document.createElement('div')
     actions.className = 'card-foot-actions'
 
+    const copyState = getCopyButtonStateForItem(item, state.copyStepByDraftId[item.id] ?? 0, msg)
     const copyBtn = createButton({
-      label: msg.copyButton,
+      label: copyState.label,
+      shortLabel: copyState.shortLabel,
       icon: 'copy',
       className: 'btn btn-copy',
-      title: msg.copyButton,
+      title: copyState.label,
+      ariaLabel: copyState.label,
       testId: `copy-button-${item.id}`,
       onClick: () => {
-        void controller.copyDraft(item.id)
+        void controller.copyNextStep(item.id)
       }
     })
     copyBtn.dataset.cardAction = 'true'
@@ -569,7 +1028,7 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
 
     actions.append(copyBtn, deleteBtn)
     foot.append(metaGroup, actions)
-    card.append(body, thumbsSlot, foot)
+    card.appendChild(foot)
     return card
   }
 
@@ -581,6 +1040,31 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     if (composerTextarea.value !== state.composerText) {
       composerTextarea.value = state.composerText
       autoSizeTextarea(composerTextarea)
+    }
+
+    renderThumbsIntoSlot(composerThumbsSlot, {
+      target: 'composer',
+      text: state.composerText,
+      images: state.composerImages,
+      mode: 'edit',
+      uploadingCount: state.composerUploadingCount,
+      state,
+      msg
+    })
+
+    if (state.composerNotice !== null) {
+      composerNoticeSlot.replaceChildren(
+        buildCardNoticeCallout(
+          state.composerNotice,
+          msg,
+          (imageId) => {
+            void controller.saveAsImage(imageId)
+          },
+          'composer'
+        )
+      )
+    } else {
+      composerNoticeSlot.replaceChildren()
     }
 
     const hasContent = state.composerText.length > 0 || state.composerImages.length > 0
@@ -613,6 +1097,153 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
       composerErrorText.textContent = msg.saveFailedText
       retryComposerLabel.textContent = msg.retrySaveButton
     }
+  }
+
+  function renderViewer(state: PanelState, msg: Messages): void {
+    const viewer = state.viewer
+    if (viewer === null) {
+      viewerSlot.replaceChildren()
+      return
+    }
+
+    const images =
+      viewer.target === 'composer'
+        ? state.composerImages
+        : (state.drafts.items.find((item) => item.id === viewer.target)?.images ?? [])
+    const img = images[viewer.imageIndex]
+    if (!img) {
+      viewerSlot.replaceChildren()
+      return
+    }
+
+    const overlay = document.createElement('div')
+    overlay.className = 'viewer-overlay'
+    overlay.setAttribute('role', 'dialog')
+    overlay.setAttribute('aria-modal', 'true')
+    overlay.setAttribute('aria-label', msg.imageCounter(viewer.imageIndex + 1, images.length))
+    overlay.dataset.testid = 'image-viewer'
+    overlay.dataset.cardAction = 'true'
+
+    // Top bar
+    const topBar = document.createElement('div')
+    topBar.className = 'viewer-bar'
+
+    const counter = document.createElement('span')
+    counter.className = 'viewer-counter'
+    counter.dataset.testid = 'viewer-counter'
+    counter.textContent = msg.imageCounter(viewer.imageIndex + 1, images.length)
+
+    const meta = document.createElement('span')
+    meta.className = 'meta-text'
+    meta.dataset.testid = 'viewer-meta'
+    meta.textContent = `${img.w}×${img.h} · ${formatImageSize(img.bytes)}`
+
+    const spacerTop = document.createElement('span')
+    spacerTop.className = 'grow'
+
+    const closeBtn = createButton({
+      label: msg.closeButton,
+      className: 'btn btn-ghost',
+      testId: 'viewer-close',
+      onClick: () => {
+        controller.closeViewer()
+      }
+    })
+    topBar.append(counter, meta, spacerTop, closeBtn)
+
+    // Center stage
+    const stage = document.createElement('div')
+    stage.className = 'viewer-stage'
+
+    if (viewer.loading) {
+      const sk = document.createElement('div')
+      sk.className = 'viewer-loading skeleton'
+      sk.dataset.testid = 'viewer-loading'
+      stage.appendChild(sk)
+    } else if (viewer.missing || !isSafeImageSrc(viewer.fullUrl)) {
+      const missingEl = document.createElement('div')
+      missingEl.className = 'viewer-missing'
+      missingEl.dataset.testid = 'viewer-missing'
+      missingEl.textContent = msg.missingImage
+      stage.appendChild(missingEl)
+    } else {
+      const imgEl = document.createElement('img')
+      imgEl.className = 'viewer-img'
+      imgEl.src = viewer.fullUrl
+      imgEl.alt = msg.imageCounter(viewer.imageIndex + 1, images.length)
+      imgEl.dataset.testid = 'viewer-image'
+      stage.appendChild(imgEl)
+    }
+
+    overlay.append(topBar, stage)
+
+    // Optional inline viewer notice
+    if (viewer.notice !== null) {
+      overlay.appendChild(
+        buildCardNoticeCallout(
+          viewer.notice,
+          msg,
+          () => {
+            void controller.saveViewerImage()
+          },
+          'viewer'
+        )
+      )
+    }
+
+    // Bottom action bar
+    const bottomBar = document.createElement('div')
+    bottomBar.className = 'viewer-bar'
+
+    const copyImgBtn = createButton({
+      label: msg.copyImageOnly,
+      icon: 'copy',
+      className: 'btn',
+      testId: 'viewer-copy',
+      onClick: () => {
+        void controller.copyViewerImage()
+      }
+    })
+    copyImgBtn.disabled = viewer.missing
+
+    const saveImgBtn = createButton({
+      label: msg.saveAsButton,
+      icon: 'save',
+      className: 'btn btn-ghost',
+      testId: 'viewer-save',
+      onClick: () => {
+        void controller.saveViewerImage()
+      }
+    })
+    saveImgBtn.disabled = viewer.missing
+
+    const spacerBottom = document.createElement('span')
+    spacerBottom.className = 'grow'
+
+    bottomBar.append(copyImgBtn, saveImgBtn, spacerBottom)
+
+    if (images.length > 1) {
+      const prevBtn = createButton({
+        label: msg.prevImage,
+        className: 'btn btn-ghost',
+        testId: 'viewer-prev',
+        onClick: () => {
+          void controller.viewerPrev()
+        }
+      })
+      const nextBtn = createButton({
+        label: msg.nextImage,
+        className: 'btn btn-ghost',
+        testId: 'viewer-next',
+        onClick: () => {
+          void controller.viewerNext()
+        }
+      })
+      bottomBar.append(prevBtn, nextBtn)
+    }
+
+    overlay.appendChild(bottomBar)
+    viewerSlot.replaceChildren(overlay)
   }
 
   function renderLoading(msg: Messages): void {
@@ -668,11 +1299,16 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
       bodyEl.replaceChildren(readyContainer)
     }
 
-    // 1. Top notice banner
-    if (state.notice !== null) {
+    // 1. Top notice banner (avoid duplicating a copy notice already shown inside the card)
+    const hideDuplicateCopiedBanner =
+      state.notice !== null &&
+      state.notice.kind === 'copied' &&
+      state.notice.draftId !== undefined &&
+      state.cardNotices[state.notice.draftId] !== undefined
+
+    if (state.notice !== null && !hideDuplicateCopiedBanner) {
       const noticeEl = document.createElement('div')
-      noticeEl.className =
-        state.notice.tone === 'danger' ? 'callout is-danger' : 'callout'
+      noticeEl.className = state.notice.tone === 'danger' ? 'callout is-danger' : 'callout'
       noticeEl.dataset.testid = 'top-notice'
       noticeEl.setAttribute('role', state.notice.tone === 'danger' ? 'alert' : 'status')
 
@@ -744,7 +1380,7 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     parkedHeaderSlot.replaceChildren(header)
 
     // 3. Parked drafts list or empty state (reconcile in place to preserve edit textarea focus & IME!)
-    let justEnteredEdit: EditCardRefs | null = null
+    let justEnteredEdit: EditCardParts | null = null
     if (state.drafts.items.length === 0) {
       activeEditCard = null
       parkedListEl.replaceChildren()
@@ -771,19 +1407,27 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
           keptActiveEdit = true
           if (activeEditCard && activeEditCard.id === item.id) {
             updateEditCard(
-              activeEditCard.refs,
+              activeEditCard.parts,
               item,
+              state,
               state.editSaveState,
               state.editSaveErrorReason,
               msg
             )
-            desiredNodes.push(activeEditCard.refs.root)
+            desiredNodes.push(activeEditCard.parts.root)
           } else {
-            const refs = createEditCard(item, msg)
-            updateEditCard(refs, item, state.editSaveState, state.editSaveErrorReason, msg)
-            activeEditCard = { id: item.id, refs }
-            justEnteredEdit = refs
-            desiredNodes.push(refs.root)
+            const parts = createEditCard(item, state, msg)
+            updateEditCard(
+              parts,
+              item,
+              state,
+              state.editSaveState,
+              state.editSaveErrorReason,
+              msg
+            )
+            activeEditCard = { id: item.id, parts }
+            justEnteredEdit = parts
+            desiredNodes.push(parts.root)
           }
           continue
         }
@@ -815,7 +1459,7 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
       }
     }
 
-    // 4. Recently Deleted collapsible
+    // 4. Recently Deleted collapsible (text + image badge only, NO thumbnails per 21 V5 §6)
     const deletedSection = document.createElement('section')
     deletedSection.className = 'deleted-section'
     deletedSection.dataset.testid = 'recently-deleted'
@@ -895,7 +1539,7 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     deletedSlot.replaceChildren(deletedSection)
 
     if (activeEditCard !== null) {
-      autoSizeTextarea(activeEditCard.refs.textarea)
+      autoSizeTextarea(activeEditCard.parts.textarea)
     }
 
     if (justEnteredEdit !== null) {
@@ -920,14 +1564,17 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     if (state.loadState === 'loading') {
       activeEditCard = null
       renderLoading(msg)
+      renderViewer(state, msg)
       return
     }
     if (state.loadState === 'loadError') {
       activeEditCard = null
       renderLoadError(msg)
+      renderViewer(state, msg)
       return
     }
     renderReady(state, msg)
+    renderViewer(state, msg)
   }
 
   update(latestState)
@@ -936,6 +1583,7 @@ export function createPanelView(root: HTMLElement, controller: PanelController):
     update,
     dispose(): void {
       document.removeEventListener('click', onDocumentClick)
+      document.removeEventListener('keydown', onDocumentKeyDown)
       activeEditCard = null
     }
   }

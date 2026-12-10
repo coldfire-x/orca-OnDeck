@@ -12,15 +12,29 @@ import {
 import {
   AUTO_SAVE_DEBOUNCE_MS,
   COPIED_NOTICE_MS,
+  DUPLICATE_IMAGE_NOTICE_MS,
+  IMAGE_REMOVED_NOTICE_MS,
+  IMAGE_WARN_NOTICE_MS,
+  STEP_COPY_NEXT_NOTICE_MS,
+  base64ToBytes,
+  bytesToBase64,
+  computeThumbLayout,
   createPanelController,
+  getCopyButtonStateForItem,
+  renderCardNoticeText,
   renderNoticeText,
+  type GenerateThumbFn,
+  type IncomingImageFile,
   type PanelController,
-  type PanelState
+  type PanelState,
+  type SaveAsFn
 } from './controller'
 import { getMessages } from '../i18n'
 import {
   DRAFTS_BUDGET_BYTES,
+  IMAGE_CHUNK_BYTES,
   MAX_DRAFT_LENGTH,
+  MAX_IMAGE_BYTES,
   canPark,
   countCopied,
   countParked,
@@ -163,6 +177,8 @@ async function mountController(options?: {
   visible?: boolean
   initialTime?: number
   waitReady?: boolean
+  saveAs?: SaveAsFn
+  generateThumb?: GenerateThumbFn
 }): Promise<MountedController> {
   const host =
     options?.host ??
@@ -221,6 +237,8 @@ async function mountController(options?: {
     storage: bridgedStorage,
     plugin,
     locale: options?.locale ?? 'zh-CN',
+    saveAs: options?.saveAs,
+    generateThumb: options?.generateThumb,
     isVisible: () => visible,
     now: clock.now,
     setTimeout: clock.setTimeout,
@@ -2432,6 +2450,831 @@ describe('On Deck v0.3 HTML panel W4 (H-03, H-04, H-16, U3-12 & budget guard)', 
     assert.ok(measureDraftsBytes(storedAfter) <= DRAFTS_BUDGET_BYTES)
     assert.equal(storedAfter.items[0].id, 'w-big', 'pending worker inbox draft merged at top')
     assert.equal(storedAfter.items.length, 16)
+
+    await mounted.unmount()
+  })
+})
+
+function makePngBytes(size: number, seedByte = 0x42): Uint8Array {
+  const buf = new Uint8Array(Math.max(16, size))
+  // PNG magic header
+  buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
+  for (let i = 8; i < buf.byteLength; i += 1) {
+    buf[i] = (seedByte + i) & 0xff
+  }
+  return buf
+}
+
+function makeIncomingPng(size: number, seedByte = 0x42, w = 800, h = 480): IncomingImageFile {
+  return {
+    bytes: makePngBytes(size, seedByte),
+    mime: 'image/png',
+    w,
+    h
+  }
+}
+
+describe('On Deck v0.3 HTML panel W5 images & sequential copy (H-04 ~ H-13, U3-11)', () => {
+  test('H-04, H-05 & H-06: chunked imageWrite (2.5 MiB -> 3 chunks), upload placeholder, thumbWrite, compose persistence, and duplicate detection (U3-11)', async () => {
+    const zhMsg = getMessages('zh-CN')
+    const receivedChunks: {
+      uploadId: string
+      seq: number
+      last: boolean
+      byteLength: number
+      data: Uint8Array
+      mime?: string
+      w?: number
+      h?: number
+    }[] = []
+    const thumbWrites: { id: string; dataB64: string }[] = []
+
+    let releaseFirstChunk: (() => void) | null = null
+    let uploadCounter = 0
+
+    const pendingBytes = new Map<string, Uint8Array[]>()
+    const imgBySeed = [makeSampleImage('1'), makeSampleImage('2')]
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '带图草稿测试', NOW - 5 * MIN, NOW - 2 * MIN)
+        ])
+      },
+      locale: 'zh-CN',
+      generateThumb: async () => bytesToBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9])),
+      requests: {
+        shown: { ok: true },
+        imageWrite: async (input: {
+          uploadId: string
+          seq: number
+          dataB64: string
+          last: boolean
+          mime?: string
+          w?: number
+          h?: number
+        }) => {
+          const decoded = base64ToBytes(input.dataB64)
+          receivedChunks.push({
+            uploadId: input.uploadId,
+            seq: input.seq,
+            last: input.last,
+            byteLength: decoded.byteLength,
+            data: decoded,
+            mime: input.mime,
+            w: input.w,
+            h: input.h
+          })
+          if (input.seq === 0 && receivedChunks.length === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstChunk = resolve
+            })
+          }
+          const arr = pendingBytes.get(input.uploadId) ?? []
+          arr.push(decoded)
+          pendingBytes.set(input.uploadId, arr)
+          if (!input.last) {
+            return { ok: true }
+          }
+          pendingBytes.delete(input.uploadId)
+          const idx = uploadCounter++
+          const base = imgBySeed[Math.min(idx, imgBySeed.length - 1)]
+          const totalBytes = arr.reduce((sum, c) => sum + c.byteLength, 0)
+          return {
+            ok: true,
+            image: {
+              ...base,
+              bytes: totalBytes,
+              w: input.w ?? base.w,
+              h: input.h ?? base.h
+            }
+          }
+        },
+        thumbWrite: (input: { id: string; dataB64: string }) => {
+          thumbWrites.push(input)
+          // Simulate thumbWrite failure on 2nd upload to verify failures are ignored safely
+          if (thumbWrites.length === 2) {
+            throw hostError('unavailable', 'thumb disk error')
+          }
+          return { ok: true }
+        }
+      }
+    })
+
+    // 1. Add a 2.5 MiB image to composer -> verify upload placeholder while in-flight & 3 chunks (1 MiB, 1 MiB, 0.5 MiB)
+    const bigSize = Math.floor(2.5 * IMAGE_CHUNK_BYTES)
+    const bigIncoming = makeIncomingPng(bigSize, 0x11, 1280, 720)
+    const uploadPromise = mounted.controller.addImagesToComposer([bigIncoming])
+    await flushMicrotasks()
+
+    assert.equal(mounted.controller.getState().composerUploadingCount, 1, 'placeholder shown while uploading')
+    assert.ok(releaseFirstChunk, 'first chunk should be in flight')
+    ;(releaseFirstChunk as () => void)()
+
+    await uploadPromise
+    await mounted.controller.settled()
+
+    assert.equal(mounted.controller.getState().composerUploadingCount, 0)
+    assert.equal(receivedChunks.length, 3, '2.5 MiB split into exactly 3 chunks')
+    assert.deepEqual(
+      receivedChunks.map((c) => [c.seq, c.last, c.byteLength]),
+      [
+        [0, false, IMAGE_CHUNK_BYTES],
+        [1, false, IMAGE_CHUNK_BYTES],
+        [2, true, bigSize - 2 * IMAGE_CHUNK_BYTES]
+      ]
+    )
+    assert.equal(mounted.controller.getState().composerImages.length, 1)
+    assert.equal(mounted.controller.getState().composerImages[0].id, imgBySeed[0].id)
+    assert.equal(thumbWrites.length, 1)
+    assert.equal(thumbWrites[0].id, imgBySeed[0].id)
+
+    // Composer persisted compose.images immediately (survives reload)
+    const savedCompose = mounted.host.data().storage.compose as {
+      text: string
+      images?: DraftImage[]
+    }
+    assert.equal(savedCompose.images?.length, 1)
+    assert.equal(savedCompose.images?.[0].id, imgBySeed[0].id)
+
+    // U3-11: pasting the same image (same sha256) into composer is rejected with neutral duplicateImageNotice (4s)
+    uploadCounter = 0 // return same sha256 as imgBySeed[0]
+    await mounted.controller.addImagesToComposer([makeIncomingPng(256, 0x11)])
+    await mounted.controller.settled()
+    assert.equal(mounted.controller.getState().composerImages.length, 1, 'duplicate not added again')
+    assert.equal(mounted.controller.getState().composerNotice?.kind, 'duplicateImage')
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().composerNotice!, zhMsg),
+      zhMsg.duplicateImageNotice
+    )
+    await mounted.clock.advance(DUPLICATE_IMAGE_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().composerNotice, null, 'duplicate notice auto-dismisses at 4s')
+
+    // Remove composer image -> persisted cleanly
+    await mounted.controller.removeComposerImage(imgBySeed[0].id)
+    assert.equal(mounted.controller.getState().composerImages.length, 0)
+
+    // 2. Add image to an existing draft (drop/paste in edit mode): clears copiedAt, resets copy step, ignores thumbWrite failure
+    uploadCounter = 1
+    await mounted.controller.startEdit('d-1')
+    await mounted.controller.addImagesToDraft('d-1', [makeIncomingPng(1024, 0x22, 640, 480)])
+    await mounted.controller.settled()
+
+    const draftAfter = mounted.controller.getState().drafts.items[0]
+    assert.equal(draftAfter.images?.length, 1)
+    assert.equal(draftAfter.images?.[0].id, imgBySeed[1].id)
+    assert.equal(draftAfter.copiedAt, undefined, 'adding image clears copiedAt')
+    assert.equal(mounted.controller.getState().copyStepByDraftId['d-1'], undefined)
+    assert.equal(thumbWrites.length, 2, 'thumbWrite was attempted and failure safely ignored')
+    assert.equal(mounted.controller.getState().editSaveState, 'saved')
+
+    // U3-11: duplicate sha256 on draft -> not added, neutral duplicateImageNotice on card
+    uploadCounter = 1
+    await mounted.controller.addImagesToDraft('d-1', [makeIncomingPng(1024, 0x22, 640, 480)])
+    await mounted.controller.settled()
+    assert.equal(mounted.controller.getState().drafts.items[0].images?.length, 1)
+    assert.equal(mounted.controller.getState().cardNotices['d-1']?.kind, 'duplicateImage')
+
+    await mounted.unmount()
+  })
+
+  test('H-07: enforces 10 MB per-image, 4 images per-draft (partial batch + warning), 300 MB full, bad_image, and write_failed notices', async () => {
+    const zhMsg = getMessages('zh-CN')
+    let writeMode: 'ok' | 'full' | 'bad_image' | 'write_failed' | 'throw' = 'ok'
+    let nextSeed = 0
+    const seeds = ['a', 'b', 'c', 'd', 'e', 'f']
+    let imageWriteCalls = 0
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '上限测试', NOW - 5 * MIN, undefined, [
+            makeSampleImage('0'),
+            makeSampleImage('1')
+          ])
+        ])
+      },
+      locale: 'zh-CN',
+      requests: {
+        shown: { ok: true },
+        imageWrite: () => {
+          imageWriteCalls += 1
+          if (writeMode === 'full') return { ok: false, reason: 'full' }
+          if (writeMode === 'bad_image') return { ok: false, reason: 'bad_image' }
+          if (writeMode === 'write_failed') return { ok: false, reason: 'write_failed' }
+          if (writeMode === 'throw') throw hostError('unavailable', 'IPC failed')
+          const seed = seeds[nextSeed++ % seeds.length]
+          return { ok: true, image: makeSampleImage(seed) }
+        }
+      }
+    })
+
+    // 1. > 10 MB rejected BEFORE imageWrite, warning notice with exact 22 V5 wording (8s)
+    const over10Mb = makeIncomingPng(MAX_IMAGE_BYTES + 2 * 1024 * 1024, 0x99)
+    await mounted.controller.addImagesToComposer([over10Mb])
+    assert.equal(imageWriteCalls, 0, 'over-10MB image rejected before imageWrite')
+    assert.equal(mounted.controller.getState().composerNotice?.kind, 'imageTooBig')
+    assert.equal(mounted.controller.getState().composerNotice?.tone, 'warning')
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().composerNotice!, zhMsg),
+      zhMsg.imageTooBigNotice('12.0 MB')
+    )
+    await mounted.clock.advance(IMAGE_WARN_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().composerNotice, null)
+
+    // 2. Draft has 2 images; drop 4 valid files -> adds 2 (up to 4) AND warns about extra 2 (8s)!
+    await mounted.controller.addImagesToDraft('d-1', [
+      makeIncomingPng(128, 1),
+      makeIncomingPng(128, 2),
+      makeIncomingPng(128, 3),
+      makeIncomingPng(128, 4)
+    ])
+    await mounted.controller.settled()
+    assert.equal(mounted.controller.getState().drafts.items[0].images?.length, 4)
+    assert.equal(imageWriteCalls, 2, 'only uploaded up to the 4-image cap')
+    assert.equal(mounted.controller.getState().cardNotices['d-1']?.kind, 'tooManyImages')
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().cardNotices['d-1']!, zhMsg),
+      zhMsg.tooManyImagesNotice(2)
+    )
+
+    // 5th image on already-full 4-image draft -> ZERO imageWrite calls, warns extraCount=1
+    await mounted.controller.addImagesToDraft('d-1', [makeIncomingPng(128, 5)])
+    assert.equal(imageWriteCalls, 2)
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().cardNotices['d-1']!, zhMsg),
+      zhMsg.tooManyImagesNotice(1)
+    )
+    await mounted.clock.advance(IMAGE_WARN_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().cardNotices['d-1'], undefined)
+
+    // 3. 300 MB full -> warning imagesFullNotice (8s)
+    writeMode = 'full'
+    await mounted.controller.addImagesToComposer([makeIncomingPng(128, 6)])
+    assert.equal(mounted.controller.getState().composerNotice?.kind, 'imagesFull')
+    assert.equal(mounted.controller.getState().composerNotice?.tone, 'warning')
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().composerNotice!, zhMsg),
+      zhMsg.imagesFullNotice
+    )
+    await mounted.clock.advance(IMAGE_WARN_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().composerNotice, null)
+
+    // 4. bad_image -> danger imageReadFailedNotice (8s)
+    writeMode = 'bad_image'
+    await mounted.controller.addImagesToComposer([makeIncomingPng(128, 7)])
+    assert.equal(mounted.controller.getState().composerNotice?.kind, 'imageReadFailed')
+    assert.equal(mounted.controller.getState().composerNotice?.tone, 'danger')
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().composerNotice!, zhMsg),
+      zhMsg.imageReadFailedNotice
+    )
+    await mounted.clock.advance(IMAGE_WARN_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().composerNotice, null)
+
+    // 5. write_failed / throw -> danger imageSaveFailedNotice, does NOT auto-dismiss
+    writeMode = 'throw'
+    await mounted.controller.addImagesToComposer([makeIncomingPng(128, 8)])
+    assert.equal(mounted.controller.getState().composerNotice?.kind, 'imageSaveFailed')
+    assert.equal(mounted.controller.getState().composerNotice?.tone, 'danger')
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().composerNotice!, zhMsg),
+      zhMsg.imageSaveFailedNotice
+    )
+    await mounted.clock.advance(60_000)
+    assert.equal(
+      mounted.controller.getState().composerNotice?.kind,
+      'imageSaveFailed',
+      'save failed notice must NOT auto-dismiss'
+    )
+
+    await mounted.unmount()
+  })
+
+  test('H-08: thumbnail layout slicing (solo vs 3 + +N vs edit all 4) and loadThumb fallback to full image + thumbWrite', async () => {
+    const imgs = [
+      makeSampleImage('a'),
+      makeSampleImage('b'),
+      makeSampleImage('c'),
+      makeSampleImage('d'),
+      makeSampleImage('e')
+    ]
+
+    // Layout checks (H-08)
+    const solo = computeThumbLayout({ text: '', images: [imgs[0]] }, 'view')
+    assert.equal(solo.layout, 'solo')
+    assert.equal(solo.visible.length, 1)
+    assert.equal(solo.overflowCount, 0)
+
+    const soloEdit = computeThumbLayout({ text: '', images: [imgs[0]] }, 'edit')
+    assert.equal(soloEdit.layout, 'grid')
+    assert.equal(soloEdit.visible.length, 1)
+    assert.equal(soloEdit.overflowCount, 0)
+
+    const textPlusOne = computeThumbLayout({ text: 'hello', images: [imgs[0]] }, 'view')
+    assert.equal(textPlusOne.layout, 'grid')
+    assert.equal(textPlusOne.visible.length, 1)
+    assert.equal(textPlusOne.overflowCount, 0)
+
+    const threeView = computeThumbLayout({ text: 'hello', images: imgs.slice(0, 3) }, 'view')
+    assert.equal(threeView.layout, 'grid')
+    assert.equal(threeView.visible.length, 3)
+    assert.equal(threeView.overflowCount, 0)
+
+    const fourView = computeThumbLayout({ text: 'hello', images: imgs.slice(0, 4) }, 'view')
+    assert.equal(fourView.layout, 'grid')
+    assert.equal(fourView.visible.length, 3)
+    assert.equal(fourView.overflowCount, 1)
+
+    const fiveView = computeThumbLayout({ text: 'hello', images: imgs }, 'view')
+    assert.equal(fiveView.layout, 'grid')
+    assert.equal(fiveView.visible.length, 3)
+    assert.equal(fiveView.overflowCount, 2)
+
+    const fourEdit = computeThumbLayout({ text: 'hello', images: imgs.slice(0, 4) }, 'edit')
+    assert.equal(fourEdit.layout, 'grid')
+    assert.equal(fourEdit.visible.length, 4)
+    assert.equal(fourEdit.overflowCount, 0)
+
+    // loadThumb: direct thumb hit vs status-bar image missing thumb -> falls back to full + thumbWrite (31 §23)
+    const fullBytes = makePngBytes(64, 0x33)
+    const genThumbB64 = bytesToBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]))
+    const thumbWrites: { id: string; dataB64: string }[] = []
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '', NOW - MIN, undefined, [imgs[0], imgs[1]])
+        ])
+      },
+      generateThumb: async () => genThumbB64,
+      requests: {
+        shown: { ok: true },
+        imageRead: (input: { id: string; kind: 'thumb' | 'full'; offset: number }) => {
+          if (input.id === imgs[0].id && input.kind === 'thumb') {
+            return { ok: true, dataB64: genThumbB64, done: true, mime: 'image/jpeg' }
+          }
+          if (input.id === imgs[1].id && input.kind === 'thumb') {
+            return { ok: false, reason: 'missing' }
+          }
+          if (input.id === imgs[1].id && input.kind === 'full') {
+            const half = Math.floor(fullBytes.byteLength / 2)
+            if (input.offset === 0) {
+              return {
+                ok: true,
+                dataB64: bytesToBase64(fullBytes.subarray(0, half)),
+                done: false,
+                mime: 'image/png'
+              }
+            }
+            return {
+              ok: true,
+              dataB64: bytesToBase64(fullBytes.subarray(half)),
+              done: true,
+              mime: 'image/png'
+            }
+          }
+          return { ok: false, reason: 'missing' }
+        },
+        thumbWrite: (input: { id: string; dataB64: string }) => {
+          thumbWrites.push(input)
+          return { ok: true }
+        }
+      }
+    })
+
+    await mounted.controller.loadThumb(imgs[0].id)
+    assert.equal(mounted.controller.getState().imageAssets[imgs[0].id]?.status, 'ready')
+    assert.equal(
+      mounted.controller.getState().imageAssets[imgs[0].id]?.thumbUrl,
+      `data:image/jpeg;base64,${genThumbB64}`
+    )
+
+    await mounted.controller.loadThumb(imgs[1].id)
+    await mounted.controller.settled()
+    assert.equal(mounted.controller.getState().imageAssets[imgs[1].id]?.status, 'ready')
+    assert.equal(
+      mounted.controller.getState().imageAssets[imgs[1].id]?.thumbUrl,
+      `data:image/jpeg;base64,${genThumbB64}`
+    )
+    assert.deepEqual(thumbWrites, [{ id: imgs[1].id, dataB64: genThumbB64 }])
+
+    await mounted.unmount()
+  })
+
+  test('H-09: lightbox viewer open/prev/next/close and copyViewerImage marks copiedAt WITHOUT advancing card sequential copy step', async () => {
+    const zhMsg = getMessages('zh-CN')
+    const img1 = makeSampleImage('a')
+    const img2 = makeSampleImage('b')
+    const png1 = makePngBytes(48, 0x01)
+    const png2 = makePngBytes(64, 0x02)
+    const imageCopyCalls: string[] = []
+    let imageCopyOk = true
+    let saveAsSyncCalls = 0
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '文字加两张图', NOW - 5 * MIN, undefined, [img1, img2])
+        ])
+      },
+      locale: 'zh-CN',
+      saveAs: async () => {
+        saveAsSyncCalls += 1
+        return { status: 'saved' }
+      },
+      requests: {
+        shown: { ok: true },
+        copy: { ok: true },
+        imageRead: (input: { id: string; kind: 'thumb' | 'full'; offset: number }) => {
+          if (input.id === img1.id && input.kind === 'full') {
+            return { ok: true, dataB64: bytesToBase64(png1), done: true, mime: 'image/png' }
+          }
+          if (input.id === img2.id && input.kind === 'full') {
+            return { ok: true, dataB64: bytesToBase64(png2), done: true, mime: 'image/png' }
+          }
+          return { ok: false, reason: 'missing' }
+        },
+        imageCopy: (input: { id: string }) => {
+          imageCopyCalls.push(input.id)
+          return imageCopyOk ? { ok: true } : { ok: false, reason: 'copy_failed' }
+        }
+      }
+    })
+
+    // Advance card sequential copy to step 1 (image 1)
+    await mounted.controller.copyNextStep('d-1')
+    assert.equal(mounted.controller.getState().copyStepByDraftId['d-1'], 1)
+
+    // Open viewer at index 0
+    await mounted.controller.openViewer('d-1', 0)
+    let viewer = mounted.controller.getState().viewer!
+    assert.ok(viewer)
+    assert.equal(viewer.target, 'd-1')
+    assert.equal(viewer.imageIndex, 0)
+    assert.equal(viewer.loading, false)
+    assert.equal(viewer.missing, false)
+    assert.ok(viewer.fullUrl && (viewer.fullUrl.startsWith('blob:') || viewer.fullUrl.startsWith('data:')))
+
+    // Next -> 1, Next wraps -> 0, Prev wraps -> 1
+    await mounted.controller.viewerNext()
+    assert.equal(mounted.controller.getState().viewer?.imageIndex, 1)
+    await mounted.controller.viewerNext()
+    assert.equal(mounted.controller.getState().viewer?.imageIndex, 0)
+    await mounted.controller.viewerPrev()
+    assert.equal(mounted.controller.getState().viewer?.imageIndex, 1)
+
+    // Copy image 2 inside viewer -> marks copiedAt, shows copiedImageDoneNotice(2) (4s), DOES NOT advance card step!
+    await mounted.controller.copyViewerImage()
+    assert.deepEqual(imageCopyCalls, [img2.id])
+    assert.equal(
+      mounted.controller.getState().copyStepByDraftId['d-1'],
+      1,
+      'viewer copy MUST NOT advance card sequential copy step (11 V5 S14.5)'
+    )
+    assert.equal(mounted.controller.getState().viewer?.notice?.kind, 'copiedImageDone')
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().viewer!.notice!, zhMsg),
+      zhMsg.copiedImageDoneNotice(2)
+    )
+    await mounted.clock.advance(COPIED_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().viewer?.notice, null)
+
+    // Copy failure inside viewer -> red notice + synchronous saveViewerImage
+    imageCopyOk = false
+    await mounted.controller.copyViewerImage()
+    assert.equal(mounted.controller.getState().viewer?.notice?.kind, 'copyImageFailed')
+    assert.equal(mounted.controller.getState().viewer?.notice?.tone, 'danger')
+
+    const beforeSaveCalls = saveAsSyncCalls
+    const savePromise = mounted.controller.saveViewerImage()
+    assert.equal(saveAsSyncCalls, beforeSaveCalls + 1, 'saveViewerImage invokes saveAs synchronously')
+    await savePromise
+
+    // Close viewer
+    mounted.controller.closeViewer()
+    assert.equal(mounted.controller.getState().viewer, null)
+
+    await mounted.unmount()
+  })
+
+  test('H-10: removing image in edit mode + Undo restores exact original index, and removing last image from image-only draft deletes cleanly on Done', async () => {
+    const zhMsg = getMessages('zh-CN')
+    const img0 = makeSampleImage('a')
+    const img1 = makeSampleImage('b')
+    const img2 = makeSampleImage('c')
+    const soloImg = makeSampleImage('d')
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '三张图草稿', NOW - 5 * MIN, undefined, [img0, img1, img2]),
+          makeDraft('d-solo', '', NOW - 10 * MIN, undefined, [soloImg])
+        ])
+      },
+      locale: 'zh-CN',
+      requests: { shown: { ok: true }, copy: { ok: true } }
+    })
+
+    // Advance copy step on d-1 to verify removeDraftImage resets it
+    await mounted.controller.copyNextStep('d-1')
+    assert.equal(mounted.controller.getState().copyStepByDraftId['d-1'], 1)
+
+    await mounted.controller.startEdit('d-1')
+    await mounted.controller.removeDraftImage('d-1', img1.id)
+
+    assert.equal(mounted.controller.getState().editingId, 'd-1', 'remains in edit mode')
+    assert.deepEqual(
+      mounted.controller.getState().drafts.items[0].images?.map((i) => i.id),
+      [img0.id, img2.id]
+    )
+    assert.equal(mounted.controller.getState().copyStepByDraftId['d-1'], undefined)
+    assert.equal(mounted.controller.getState().canUndo, true)
+    assert.equal(mounted.controller.getState().notice?.kind, 'imageRemoved')
+    assert.equal(renderNoticeText(mounted.controller.getState().notice!, zhMsg), zhMsg.imageRemovedNotice)
+
+    // Undo restores img1 to EXACT index 1 while keeping edit mode open!
+    await mounted.controller.undo()
+    assert.equal(mounted.controller.getState().editingId, 'd-1')
+    assert.deepEqual(
+      mounted.controller.getState().drafts.items[0].images?.map((i) => i.id),
+      [img0.id, img1.id, img2.id]
+    )
+    assert.equal(mounted.controller.getState().canUndo, false)
+    assert.equal(mounted.controller.getState().notice, null)
+
+    // Remove again and let 5s auto-dismiss expire undo
+    await mounted.controller.removeDraftImage('d-1', img2.id)
+    assert.equal(mounted.controller.getState().canUndo, true)
+    await mounted.clock.advance(IMAGE_REMOVED_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().notice, null)
+    assert.equal(mounted.controller.getState().canUndo, false)
+
+    // Remove last image from image-only draft -> clicking Done removes empty draft WITHOUT entering deleted
+    await mounted.controller.startEdit('d-solo')
+    await mounted.controller.removeDraftImage('d-solo', soloImg.id)
+    assert.equal(mounted.controller.getState().drafts.items.find((d) => d.id === 'd-solo')?.images, undefined)
+    await mounted.controller.collapseEdit()
+    assert.equal(mounted.controller.getState().drafts.items.some((d) => d.id === 'd-solo'), false)
+    assert.equal(mounted.controller.getState().drafts.deleted.length, 0, 'empty draft must NOT enter deleted')
+
+    await mounted.unmount()
+  })
+
+  test('H-11: missing image marks status="missing" in thumb and viewer, and can be removed without affecting text', async () => {
+    const missingImg = makeSampleImage('f')
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '保留这段文字', NOW - 5 * MIN, undefined, [missingImg])
+        ])
+      },
+      locale: 'zh-CN',
+      requests: {
+        shown: { ok: true },
+        imageRead: () => ({ ok: false, reason: 'missing' })
+      }
+    })
+
+    await mounted.controller.loadThumb(missingImg.id)
+    assert.equal(mounted.controller.getState().imageAssets[missingImg.id]?.status, 'missing')
+
+    await mounted.controller.openViewer('d-1', 0)
+    assert.equal(mounted.controller.getState().viewer?.missing, true)
+    assert.equal(mounted.controller.getState().viewer?.fullUrl, null)
+    mounted.controller.closeViewer()
+
+    await mounted.controller.startEdit('d-1')
+    await mounted.controller.removeDraftImage('d-1', missingImg.id)
+    await mounted.controller.collapseEdit()
+
+    const draft = mounted.controller.getState().drafts.items[0]
+    assert.equal(draft.text, '保留这段文字')
+    assert.equal(draft.images, undefined)
+
+    await mounted.unmount()
+  })
+
+  test('H-12: sequential copy cycles text -> img1 -> img2 -> text in 4 clicks, handles image-only labels, and resets on edit/add/remove/reload', async () => {
+    const zhMsg = getMessages('zh-CN')
+    const enMsg = getMessages('en')
+    const img1 = makeSampleImage('a')
+    const img2 = makeSampleImage('b')
+    const img3 = makeSampleImage('c')
+    const actions: string[] = []
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-multi', '正文内容', NOW - 5 * MIN, undefined, [img1, img2]),
+          makeDraft('d-solo-img', '', NOW - 6 * MIN, undefined, [img1]),
+          makeDraft('d-two-imgs', '', NOW - 7 * MIN, undefined, [img1, img2])
+        ])
+      },
+      locale: 'zh-CN',
+      requests: {
+        shown: { ok: true },
+        copy: (input: { text: string }) => {
+          actions.push(`text:${input.text}`)
+          return { ok: true }
+        },
+        imageCopy: (input: { id: string }) => {
+          actions.push(`img:${input.id}`)
+          return { ok: true }
+        },
+        imageWrite: () => ({ ok: true, image: img3 })
+      }
+    })
+
+    // Labels for single image-only & multi image-only
+    assert.equal(mounted.controller.getCopyButtonState('d-solo-img').label, zhMsg.copyImageOnly)
+    assert.equal(
+      getCopyButtonStateForItem({ text: '', images: [img1] }, 0, enMsg).label,
+      enMsg.copyImageOnly
+    )
+    assert.equal(
+      mounted.controller.getCopyButtonState('d-two-imgs').label,
+      zhMsg.copyImageStep(1, 1, 2)
+    )
+    await mounted.controller.copyNextStep('d-two-imgs')
+    assert.equal(
+      mounted.controller.getCopyButtonState('d-two-imgs').label,
+      zhMsg.copyImageStep(2, 2, 2)
+    )
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().cardNotices['d-two-imgs']!, zhMsg),
+      zhMsg.copiedImageNextImageNotice(1, 2)
+    )
+    await mounted.controller.copyNextStep('d-two-imgs')
+    assert.equal(
+      mounted.controller.getCopyButtonState('d-two-imgs').label,
+      zhMsg.copyImageStep(1, 1, 2)
+    )
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().cardNotices['d-two-imgs']!, zhMsg),
+      zhMsg.copiedImageDoneNotice(2)
+    )
+
+    actions.length = 0
+
+    // 4 clicks on text + 2 images: text (1/3) -> img1 (2/3) -> img2 (3/3) -> text (1/3)
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').label, zhMsg.copyTextStep(1, 3))
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').shortLabel, '1/3')
+
+    // Click 1: text
+    await mounted.controller.copyNextStep('d-multi')
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').label, zhMsg.copyImageStep(1, 2, 3))
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().cardNotices['d-multi']!, zhMsg),
+      zhMsg.copiedTextNextImageNotice
+    )
+    await mounted.clock.advance(STEP_COPY_NEXT_NOTICE_MS + 10)
+    assert.equal(mounted.controller.getState().cardNotices['d-multi'], undefined)
+
+    // Click 2: image 1
+    await mounted.controller.copyNextStep('d-multi')
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').label, zhMsg.copyImageStep(2, 3, 3))
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().cardNotices['d-multi']!, zhMsg),
+      zhMsg.copiedImageNextImageNotice(1, 2)
+    )
+
+    // Click 3: image 2 -> wraps to text (1/3)
+    await mounted.controller.copyNextStep('d-multi')
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').label, zhMsg.copyTextStep(1, 3))
+    assert.equal(
+      renderCardNoticeText(mounted.controller.getState().cardNotices['d-multi']!, zhMsg),
+      zhMsg.copiedImageDoneNotice(2)
+    )
+
+    // Click 4: text again
+    await mounted.controller.copyNextStep('d-multi')
+    assert.deepEqual(actions, ['text:正文内容', `img:${img1.id}`, `img:${img2.id}`, 'text:正文内容'])
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 1)
+
+    // Reset on edit text (Q15)
+    await mounted.controller.startEdit('d-multi')
+    mounted.controller.onEditChange('d-multi', '正文内容·修改')
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 0)
+
+    // Advance then reset on addImagesToDraft
+    await mounted.controller.copyNextStep('d-multi')
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 1)
+    await mounted.controller.addImagesToDraft('d-multi', [makeIncomingPng(128, 0x55)])
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 0)
+
+    // Advance then reset on removeDraftImage
+    await mounted.controller.copyNextStep('d-multi')
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 1)
+    await mounted.controller.removeDraftImage('d-multi', img3.id)
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 0)
+
+    // Advance then reset on reload (retryLoad)
+    await mounted.controller.copyNextStep('d-multi')
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 1)
+    await mounted.controller.retryLoad()
+    assert.equal(mounted.controller.getCopyButtonState('d-multi').stepIndex, 0)
+
+    await mounted.unmount()
+  })
+
+  test('H-13: copy image failure keeps step index, shows non-dismissing danger notice, and saveAsImage invokes deps.saveAs SYNCHRONOUSLY without waiting for imageRead', async () => {
+    const zhMsg = getMessages('zh-CN')
+    const img1 = makeSampleImage('a')
+    const img2 = makeSampleImage('b')
+    const fullPng = makePngBytes(120, 0x77)
+    let imageReadCalls = 0
+    let saveAsCalledSync = false
+    let capturedSaveAsOptions: {
+      suggestedName?: string
+      mimeType?: string
+      data: Uint8Array | ArrayBuffer | string
+    } | null = null
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', '测试失败退路', NOW - 5 * MIN, undefined, [img1, img2])
+        ])
+      },
+      locale: 'zh-CN',
+      saveAs: (options) => {
+        saveAsCalledSync = true
+        capturedSaveAsOptions = options
+        return Promise.resolve({ status: 'saved' })
+      },
+      requests: {
+        shown: { ok: true },
+        copy: { ok: true },
+        imageCopy: () => ({ ok: false, reason: 'copy_failed' }),
+        imageRead: (input: { id: string; kind: 'thumb' | 'full'; offset: number }) => {
+          imageReadCalls += 1
+          assert.equal(input.id, img1.id)
+          assert.equal(input.kind, 'full')
+          const mid = 60
+          if (input.offset === 0) {
+            return {
+              ok: true,
+              dataB64: bytesToBase64(fullPng.subarray(0, mid)),
+              done: false,
+              mime: 'image/png'
+            }
+          }
+          return {
+            ok: true,
+            dataB64: bytesToBase64(fullPng.subarray(mid)),
+            done: true,
+            mime: 'image/png'
+          }
+        }
+      }
+    })
+
+    // Step 0 -> text copy succeeds -> now at step 1 (image 1)
+    await mounted.controller.copyNextStep('d-1')
+    assert.equal(mounted.controller.getState().copyStepByDraftId['d-1'], 1)
+    assert.equal(mounted.controller.getCopyButtonState('d-1').label, zhMsg.copyImageStep(1, 2, 3))
+
+    // Step 1 -> imageCopy fails!
+    await mounted.controller.copyNextStep('d-1')
+    assert.equal(
+      mounted.controller.getState().copyStepByDraftId['d-1'],
+      1,
+      'step index MUST NOT advance on image copy failure'
+    )
+    assert.equal(mounted.controller.getCopyButtonState('d-1').label, zhMsg.copyImageStep(1, 2, 3))
+
+    const failNotice = mounted.controller.getState().cardNotices['d-1']
+    assert.ok(failNotice)
+    assert.equal(failNotice.kind, 'copyImageFailed')
+    assert.equal(failNotice.tone, 'danger')
+    assert.equal(renderCardNoticeText(failNotice, zhMsg), zhMsg.copyImageFailedNotice)
+
+    // Must NOT auto-dismiss
+    await mounted.clock.advance(60_000)
+    assert.equal(mounted.controller.getState().cardNotices['d-1']?.kind, 'copyImageFailed')
+
+    // Full bytes were preloaded BEFORE showing Save As -> ZERO additional imageRead calls on click,
+    // and deps.saveAs is invoked SYNCHRONOUSLY before awaiting anything!
+    const readsBeforeClick = imageReadCalls
+    assert.equal(readsBeforeClick, 2, 'full image was preloaded in 2 chunks on failure')
+    assert.equal(saveAsCalledSync, false)
+
+    const savePromise = mounted.controller.saveAsImage(img1.id)
+    assert.equal(
+      saveAsCalledSync,
+      true,
+      'deps.saveAs MUST be invoked synchronously inside the click callback without awaiting imageRead'
+    )
+    assert.equal(imageReadCalls, readsBeforeClick, 'no extra imageRead during synchronous saveAs')
+    const saveResult = await savePromise
+    assert.deepEqual(saveResult, { status: 'saved' })
+    assert.ok(capturedSaveAsOptions)
+    assert.equal((capturedSaveAsOptions as { mimeType?: string }).mimeType, 'image/png')
+    assert.deepEqual(
+      Array.from((capturedSaveAsOptions as { data: Uint8Array }).data),
+      Array.from(fullPng)
+    )
 
     await mounted.unmount()
   })

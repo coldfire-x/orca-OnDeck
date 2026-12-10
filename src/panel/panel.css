@@ -66,7 +66,9 @@ button {
 
 button:focus-visible,
 .card-body:focus-visible,
-.deleted-toggle:focus-visible {
+.deleted-toggle:focus-visible,
+.thumb-tile:focus-visible,
+.card-foot-meta.is-clickable-edit:focus-visible {
   outline: 2px solid var(--orca-ring);
   outline-offset: 1px;
 }
@@ -123,6 +125,13 @@ button:focus-visible,
 .card.is-editing.is-error {
   border-color: var(--orca-destructive);
   box-shadow: 0 0 0 3px var(--od-danger-ring);
+}
+
+.composer-box.is-drop-target,
+.card.is-drop-target {
+  outline: 2px dashed var(--orca-ring);
+  outline-offset: -4px;
+  background: color-mix(in srgb, var(--orca-accent) 70%, var(--orca-card));
 }
 
 .card.is-copied {
@@ -214,6 +223,11 @@ button:focus-visible,
   gap: 6px;
   min-width: 0;
   overflow: hidden;
+}
+
+.card-foot-meta.is-clickable-edit {
+  cursor: pointer;
+  border-radius: 4px;
 }
 
 .card-foot-actions {
@@ -568,9 +582,182 @@ button:focus-visible,
   padding: 2px 4px;
 }
 
-/* Slots reserved for W5 image thumbnails & viewer */
+/* Image thumbnails, solo preview, missing & upload placeholders (22 V5 §4) */
 .thumbs-slot:empty,
+.notice-slot:empty,
 .viewer-slot:empty {
+  display: none;
+}
+
+.thumbs-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 11px 0;
+}
+
+.thumbs-solo {
+  padding: 9px 11px 0;
+}
+
+.thumb-tile {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--orca-border);
+  background: var(--orca-muted);
+  cursor: zoom-in;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.thumb-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.thumb-tile.is-solo {
+  width: 100%;
+  height: auto;
+  min-height: 72px;
+  max-height: 150px;
+}
+
+.thumb-tile.is-solo img {
+  width: 100%;
+  height: auto;
+  max-height: 150px;
+  object-fit: contain;
+  background: var(--orca-muted);
+}
+
+.thumb-tile.is-missing {
+  background: var(--orca-muted);
+  color: var(--orca-muted-foreground);
+  cursor: default;
+  padding: 4px;
+  text-align: center;
+}
+
+.thumb-missing-text {
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--orca-muted-foreground);
+  word-break: break-word;
+}
+
+.thumb-skeleton {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+
+.thumb-uploading {
+  cursor: default;
+  border-style: dashed;
+}
+
+.thumb-more {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--orca-muted-foreground);
+  background: var(--orca-muted);
+  cursor: pointer;
+}
+
+.thumb-more:hover {
+  background: var(--orca-accent);
+  color: var(--orca-accent-foreground);
+}
+
+.thumb-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  line-height: 1;
+  background: color-mix(in srgb, var(--orca-foreground) 72%, transparent);
+  color: var(--orca-background);
+  cursor: pointer;
+}
+
+.thumb-remove:hover {
+  background: var(--orca-foreground);
+}
+
+/* Lightbox viewer overlay (22 V5 §4) */
+.viewer-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  background: color-mix(in srgb, var(--orca-background) 97%, transparent);
+  color: var(--orca-foreground);
+}
+
+.viewer-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: none;
+}
+
+.viewer-counter {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.viewer-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--orca-muted);
+  border: 1px solid var(--orca-border);
+  border-radius: calc(var(--orca-radius) - 2px);
+  overflow: hidden;
+  padding: 6px;
+}
+
+.viewer-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.viewer-loading {
+  width: 60%;
+  height: 40%;
+}
+
+.viewer-missing {
+  font-size: 12.5px;
+  color: var(--orca-muted-foreground);
+}
+
+.btn-copy .btn-short-label {
   display: none;
 }
 
@@ -587,6 +774,10 @@ button:focus-visible,
 
   .btn-copy .btn-label {
     display: none;
+  }
+
+  .btn-copy .btn-short-label:not([hidden]) {
+    display: inline;
   }
 
   .btn-copy {
