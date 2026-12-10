@@ -16,8 +16,9 @@
         "id": "drafts",
         "title": "On Deck",
         "icon": "edit",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel/index.html",
+        "ui": "html",
+        "whenHidden": "close"
       }
     ],
     "commands": [
