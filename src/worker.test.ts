@@ -25,6 +25,7 @@ import {
 import manifest from '../orca-plugin.json' with { type: 'json' }
 import * as workerMain from './worker'
 import {
+  CLIP_WRITE_REASON_ALLOWLIST,
   CLIP_WRITE_SCRIPT,
   COMMAND_OPEN,
   DEFAULT_PLUGIN_KEY,
@@ -35,6 +36,7 @@ import {
   PBCOPY_PATH,
   PBCOPY_TIMEOUT_MS,
   createWorker as createRawWorker,
+  extractClipWriteReason,
   resolveDefaultScriptsDir,
   resolveOrcaCliPath,
   type ExecFileChild,
@@ -242,10 +244,25 @@ interface StatusBarUpdateParams {
 }
 
 type ExecBehavior =
-  | { kind: 'ok'; stdout?: string; delayMs?: number; onExec?: (args: readonly string[]) => Promise<void> | void }
-  | { kind: 'error'; error: ExecFileError; stdout?: string; onExec?: (args: readonly string[]) => Promise<void> | void }
+  | {
+      kind: 'ok'
+      stdout?: string
+      stderr?: string
+      delayMs?: number
+      onExec?: (args: readonly string[]) => Promise<void> | void
+    }
+  | {
+      kind: 'error'
+      error: ExecFileError
+      stdout?: string
+      stderr?: string
+      onExec?: (args: readonly string[]) => Promise<void> | void
+    }
   | { kind: 'stdin-error'; error: ExecFileError }
-  | { kind: 'deferred'; resolveWith?: { stdout?: string; error?: ExecFileError | null } }
+  | {
+      kind: 'deferred'
+      resolveWith?: { stdout?: string; stderr?: string; error?: ExecFileError | null }
+    }
 
 const DEFAULT_EXEC_PATH = '/Applications/Orca.app/Contents/MacOS/Orca'
 const EXPECTED_CLI_PATH = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -394,9 +411,9 @@ function createExecDouble(
       queueMicrotask(() => {
         const finish = (): void => {
           if (behavior.kind === 'ok') {
-            callback(null, behavior.stdout ?? '', '')
+            callback(null, behavior.stdout ?? '', behavior.stderr ?? '')
           } else if (behavior.kind === 'error') {
-            callback(behavior.error, behavior.stdout ?? '', '')
+            callback(behavior.error, behavior.stdout ?? '', behavior.stderr ?? '')
           } else if (behavior.kind === 'stdin-error') {
             for (const listener of errorListeners) {
               listener(behavior.error)
@@ -1356,9 +1373,9 @@ describe('On Deck worker v0.1.0 compatibility (W-01 ~ W-10, W-13)', () => {
   })
 })
 
-describe('On Deck v0.3.2 worker (Y-06, Y-07, count/open, images, GC, strict host)', () => {
+describe('On Deck v0.3.3 worker (Y-06, Y-07, Z-02, count/open, images, GC, strict host)', () => {
   test('Y-06: manifest declares ONLY count statusBarItem and ONLY ondeck.open ("On Deck: Open") command; activate updates ONLY count', async () => {
-    assert.equal(manifest.version, '0.3.2')
+    assert.equal(manifest.version, '0.3.3')
     assert.deepEqual(manifest.capabilities, [{ kind: 'storage:own' }])
     assert.equal(manifest.contributes.statusBarItems.length, 1)
     assert.deepEqual(
@@ -3237,6 +3254,150 @@ describe('On Deck v0.3.2 worker (Y-06, Y-07, count/open, images, GC, strict host
       })
       await worker.deactivate()
     }
+  })
+
+  test('Z-02: extractClipWriteReason & worker imageCopy log allowlisted structured failure reasons and NEVER leak raw stderr, paths, IDs, or secrets', async () => {
+    // 1) Pure helper checks across all allowlisted tokens & fallback classifiers
+    for (const token of CLIP_WRITE_REASON_ALLOWLIST) {
+      assert.equal(extractClipWriteReason(token), token)
+      assert.equal(
+        extractClipWriteReason(
+          `/Users/alice/secret/scripts/clip-write.js: execution error: Error: Error: ${token} (-2700)\n`
+        ),
+        token
+      )
+    }
+    assert.equal(
+      extractClipWriteReason(
+        'scripts/clip-write.js: execution error: Error: TypeError: pb.clearContents is not a function. (-2700)'
+      ),
+      'jxa_type_error'
+    )
+    assert.equal(
+      extractClipWriteReason('scripts/clip-write.js:1:2: script error: SyntaxError: Unexpected EOF'),
+      'jxa_syntax_error'
+    )
+    assert.equal(
+      extractClipWriteReason('scripts/clip-write.js: execution error: ReferenceError: missingVar'),
+      'jxa_ref_error'
+    )
+    assert.equal(
+      extractClipWriteReason('scripts/clip-write.js: execution error: Something unexpected (-2700)'),
+      'jxa_error'
+    )
+    assert.equal(
+      extractClipWriteReason(
+        '/Users/alice/invalid_image/scripts/clip-write.js: execution error: Error: png_failed (-2700)'
+      ),
+      'png_failed'
+    )
+    assert.equal(extractClipWriteReason('/Users/alice/secret-draft-token.png failed'), null)
+    assert.equal(extractClipWriteReason(''), null)
+    assert.equal(extractClipWriteReason(undefined), null)
+
+    // 2) End-to-end worker imageCopy logs allowlisted reasons only, with ZERO leaks
+    const secretStderrToken = 'TOP_SECRET_STDERR_LEAK_GUARD_Z02'
+    allSensitiveStrings.push(secretStderrToken)
+    const expectedWriteScript = path.join(resolveDefaultScriptsDir(), CLIP_WRITE_SCRIPT)
+    const pngBytes = makeTestPng(2048, 320, 240, 0x77)
+
+    const double = createExecDouble([
+      {
+        kind: 'error',
+        error: { code: 1, message: `${secretStderrToken} ${expectedWriteScript}` },
+        stderr: `${expectedWriteScript}: execution error: Error: Error: png_failed (-2700) ${secretStderrToken}`
+      },
+      {
+        kind: 'error',
+        error: { code: 1, message: secretStderrToken },
+        stderr: `${expectedWriteScript}: execution error: Error: TypeError: pb.clearContents is not a function ${secretStderrToken}`
+      },
+      {
+        kind: 'error',
+        error: { code: 1 },
+        stderr: `${expectedWriteScript}: execution error: Error: invalid_image (-2700)`
+      },
+      {
+        kind: 'error',
+        error: { code: 1 },
+        stderr: `${expectedWriteScript}: execution error: Error: pasteboard_write_failed (-2700)`
+      },
+      {
+        kind: 'error',
+        error: { code: 1 },
+        stderr: `unclassified failure at ${currentTestImagesDir}/secret.png ${secretStderrToken}`
+      },
+      {
+        kind: 'ok',
+        stdout: JSON.stringify({ ok: false, reason: 'bitmap_failed' })
+      },
+      {
+        kind: 'ok',
+        stdout: JSON.stringify({ ok: false, reason: `/Users/secret/${secretStderrToken}.png` })
+      }
+    ])
+
+    const host = mockHost({ capabilities: ['storage:own'] })
+    const worker = await mountWorker(
+      createWorker({
+        execFile: double.execFile,
+        getExecPath: () => DEFAULT_EXEC_PATH
+      }),
+      { host }
+    )
+
+    const upRes = await worker.request('imageWrite', {
+      uploadId: 'z02-up',
+      seq: 0,
+      dataB64: pngBytes.toString('base64'),
+      last: true,
+      w: 320,
+      h: 240
+    })
+    assert.equal(upRes.ok, true)
+    if (!upRes.ok || !upRes.image) assert.fail('expected upload ok')
+    const imgId = upRes.image.id
+    const imgPath = path.join(currentTestImagesDir, `${imgId}.png`)
+
+    for (let i = 0; i < 7; i += 1) {
+      const res = await worker.request('imageCopy', { id: imgId })
+      assert.deepEqual(res, { ok: false, reason: 'copy_failed' })
+    }
+
+    // Verify exact log lines for each failure mode
+    assert.deepEqual(worker.logs, [
+      'imageCopy failed: code=1 reason=png_failed',
+      'imageCopy failed: code=1 reason=jxa_type_error',
+      'imageCopy failed: code=1 reason=invalid_image',
+      'imageCopy failed: code=1 reason=pasteboard_write_failed',
+      'imageCopy failed: code=1',
+      'imageCopy failed: reason=bitmap_failed',
+      'imageCopy failed: reason=script_false'
+    ])
+
+    const joined = worker.logs.join('\n')
+    assert.equal(joined.includes(secretStderrToken), false)
+    assert.equal(joined.includes(expectedWriteScript), false)
+    assert.equal(joined.includes(currentTestImagesDir), false)
+    assert.equal(joined.includes(imgPath), false)
+    assert.equal(joined.includes(imgId), false)
+
+    // Production worker NEVER sets ON_DECK_TEST_PASTEBOARD or alters the 4-arg osascript contract
+    assert.equal(double.calls.length, 7)
+    for (const call of double.calls) {
+      assert.equal(call.file, OSASCRIPT_PATH)
+      assert.deepEqual(call.args, ['-l', 'JavaScript', expectedWriteScript, imgPath])
+      assert.equal(call.options.env, undefined)
+    }
+
+    allWorkerAudits.push({
+      name: 'Z-02',
+      host,
+      externalSetKeys: [],
+      logs: [...worker.logs],
+      refusals: [...worker.refusals]
+    })
+    await worker.deactivate()
   })
 
   test('Y-07: across all worker tests, worker performs ZERO storage writes/deletes (not even inbox.*), ONLY updates count, runs strictly 3 fixed binaries without shell (ZERO pbpaste / clip-read.js), and leaks ZERO sensitive content', () => {

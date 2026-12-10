@@ -1178,14 +1178,63 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
     }
   }
 
-  const generateAndUploadThumb = (id: string, bytes: Uint8Array, mime: ImageMime): void => {
+  const fallbackThumbToBlob = (id: string, bytes: Uint8Array, mime: ImageMime): void => {
+    if (disposed) return
+    const created = createBlobUrlSafe(bytes, mime)
+    if (created.isBlob) {
+      const prevBlob = ownedThumbBlobUrls.get(id)
+      if (prevBlob && prevBlob !== created.url) {
+        revokeBlobUrlSafe(prevBlob)
+      }
+      ownedThumbBlobUrls.set(id, created.url)
+    }
+    setImageAsset(id, { status: 'ready', thumbUrl: created.url })
+  }
+
+  const prepareUploadedImageThumb = (
+    id: string,
+    bytes: Uint8Array,
+    mime: ImageMime
+  ): ImageAssetState | null => {
+    if (disposed) return null
+    const current = state.imageAssets[id]
+    if (current && current.status === 'ready') return null
+
     const generateThumb = deps.generateThumb
-    if (!generateThumb) return
+    if (!generateThumb) {
+      const created = createBlobUrlSafe(bytes, mime)
+      const prevBlob = ownedThumbBlobUrls.get(id)
+      if (created.isBlob) {
+        if (prevBlob && prevBlob !== created.url) {
+          revokeBlobUrlSafe(prevBlob)
+        }
+        ownedThumbBlobUrls.set(id, created.url)
+      } else if (prevBlob) {
+        revokeBlobUrlSafe(prevBlob)
+        ownedThumbBlobUrls.delete(id)
+      }
+      return { status: 'ready', thumbUrl: created.url }
+    }
+
+    if (loadingThumbs.has(id)) {
+      return current ? null : { status: 'loading' }
+    }
+
+    let releaseStart!: () => void
+    const started = new Promise<void>((resolve) => {
+      releaseStart = resolve
+    })
 
     const run = (async () => {
+      await started
+      if (disposed) return
       try {
         const thumbB64 = await generateThumb(bytes, mime)
-        if (disposed || !thumbB64) return
+        if (disposed) return
+        if (!thumbB64) {
+          fallbackThumbToBlob(id, bytes, mime)
+          return
+        }
         setImageAsset(id, {
           status: 'ready',
           thumbUrl: `data:image/jpeg;base64,${thumbB64}`
@@ -1194,9 +1243,22 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
       } catch (err) {
         const code = extractPanelErrorCode(err, 'thumb_generate_error')
         warnLog(`on-deck thumbWrite failed: code=${code}`)
+        if (state.imageAssets[id]?.status !== 'ready') {
+          fallbackThumbToBlob(id, bytes, mime)
+        }
       }
     })()
+
+    loadingThumbs.set(id, run)
+    const cleanup = () => {
+      if (loadingThumbs.get(id) === run) {
+        loadingThumbs.delete(id)
+      }
+    }
+    run.then(cleanup, cleanup)
     trackOp(run)
+    releaseStart()
+    return { status: 'loading' }
   }
 
   const loadThumbInternal = (id: string): Promise<void> => {
@@ -2407,22 +2469,22 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
           }
 
           fullImageCache.set(image.id, { bytes: file.bytes, mime: image.mime })
-          if (!deps.generateThumb) {
-            const created = createBlobUrlSafe(file.bytes, image.mime)
-            if (created.isBlob) {
-              ownedThumbBlobUrls.set(image.id, created.url)
-            }
-            setImageAsset(image.id, { status: 'ready', thumbUrl: created.url })
-          }
-
+          const seededAsset = prepareUploadedImageThumb(image.id, file.bytes, image.mime)
           const nextImages = [...state.composerImages, cloneImage(image)]
           composerDirty = true
           patchState({
             composerImages: nextImages,
-            composerSaveState: 'saving'
+            composerSaveState: 'saving',
+            ...(seededAsset
+              ? {
+                  imageAssets: {
+                    ...state.imageAssets,
+                    [image.id]: seededAsset
+                  }
+                }
+              : {})
           })
           addedAny = true
-          generateAndUploadThumb(image.id, file.bytes, image.mime)
         }
 
         if (addedAny && !disposed) {
@@ -2486,7 +2548,6 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
           }
 
           const image = uploaded.image
-          let committed = false
           await withDraftsLock(async () => {
             if (disposed || state.loadState !== 'ready') return
             const latestDraft = state.drafts.items.find((item) => item.id === draftId)
@@ -2541,29 +2602,25 @@ export function createPanelController(deps: PanelControllerDeps): PanelControlle
             }
 
             fullImageCache.set(image.id, { bytes: file.bytes, mime: image.mime })
-            if (!deps.generateThumb) {
-              const created = createBlobUrlSafe(file.bytes, image.mime)
-              if (created.isBlob) {
-                ownedThumbBlobUrls.set(image.id, created.url)
-              }
-              setImageAsset(image.id, { status: 'ready', thumbUrl: created.url })
-            }
-
             clearUndoAndNotice()
+            const seededAsset = prepareUploadedImageThumb(image.id, file.bytes, image.mime)
             patchState({
               drafts: writeResult.drafts,
               copyStepByDraftId: resetCopyStepForDraft(draftId),
+              ...(seededAsset
+                ? {
+                    imageAssets: {
+                      ...state.imageAssets,
+                      [image.id]: seededAsset
+                    }
+                  }
+                : {}),
               ...(stayedEditingSameCard
                 ? { editSaveState: 'saved' as SaveState, editSaveErrorReason: null }
                 : {})
             })
-            committed = true
             maybeRetryDeferredInbox()
           })
-
-          if (committed && !disposed) {
-            generateAndUploadThumb(image.id, file.bytes, image.mime)
-          }
         }
       })()
 

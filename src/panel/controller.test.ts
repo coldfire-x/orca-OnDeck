@@ -3834,3 +3834,263 @@ describe('On Deck v0.3.1 HTML panel message limits, throttle, backoff & logging 
     }
   })
 })
+
+describe('On Deck v0.3.3 early thumb read race (Z-04)', () => {
+  test('Z-04: pasting into composer & editing draft with view-like subscriber issues ZERO imageRead(thumb), runs generateThumb & thumbWrite once each, and transitions loading -> ready', async () => {
+    const imgComposer = makeSampleImage('c')
+    const imgDraft = makeSampleImage('d')
+    const uploadedOrder = [imgComposer, imgDraft]
+    let uploadIdx = 0
+
+    const thumbReads: Array<{ id: string; kind: string; offset: number }> = []
+    const thumbWrites: Array<{ id: string; dataB64: string }> = []
+    const generateCalls: Array<{ bytesLen: number; mime: string }> = []
+    const pendingThumbs: Array<(val: string | null) => void> = []
+
+    const mounted = await mountController({
+      storage: {
+        drafts: makeDraftsStorage([
+          makeDraft('d-1', 'Z-04 草稿', NOW - 3 * MIN, NOW - 2 * MIN)
+        ])
+      },
+      locale: 'zh-CN',
+      generateThumb: (bytes, mime) => {
+        generateCalls.push({ bytesLen: bytes.byteLength, mime })
+        return new Promise<string | null>((resolve) => {
+          pendingThumbs.push(resolve)
+        })
+      },
+      requests: {
+        shown: { ok: true },
+        imageWrite: (input: { last: boolean }) => {
+          if (!input.last) return { ok: true }
+          const image = uploadedOrder[uploadIdx++]
+          return { ok: true, image }
+        },
+        imageRead: (input: { id: string; kind: string; offset: number }) => {
+          if (input.kind === 'thumb') {
+            thumbReads.push(input)
+          }
+          return { ok: false, reason: 'missing' }
+        },
+        thumbWrite: (input: { id: string; dataB64: string }) => {
+          thumbWrites.push(input)
+          return { ok: true }
+        }
+      }
+    })
+
+    const observedStatuses: Record<string, Array<string | undefined>> = {
+      [imgComposer.id]: [],
+      [imgDraft.id]: []
+    }
+
+    // Mimic view.ts: synchronously call loadThumb(img.id) whenever imageAssets[img.id] is undefined
+    const unsub = mounted.controller.subscribe((next) => {
+      for (const img of next.composerImages) {
+        if (next.imageAssets[img.id] === undefined) {
+          void mounted.controller.loadThumb(img.id)
+        }
+        observedStatuses[img.id]?.push(next.imageAssets[img.id]?.status)
+      }
+      for (const item of next.drafts.items) {
+        for (const img of item.images ?? []) {
+          if (next.imageAssets[img.id] === undefined) {
+            void mounted.controller.loadThumb(img.id)
+          }
+          observedStatuses[img.id]?.push(next.imageAssets[img.id]?.status)
+        }
+      }
+    })
+
+    try {
+      // 1) Paste image into composer
+      const composerAddPromise = mounted.controller.addImagesToComposer([
+        makeIncomingPng(512, 0x31, 640, 480)
+      ])
+      await composerAddPromise
+      await flushMicrotasks()
+
+      assert.equal(mounted.controller.getState().composerImages.length, 1)
+      assert.equal(mounted.controller.getState().imageAssets[imgComposer.id]?.status, 'loading')
+      assert.equal(thumbReads.length, 0, 'composer paste must not trigger early imageRead(thumb)')
+      assert.equal(generateCalls.length, 1)
+      assert.equal(pendingThumbs.length, 1)
+
+      // Even an explicit loadThumb call while generation is in-flight must reuse loadingThumbs, not call imageRead
+      const inFlightLoad = mounted.controller.loadThumb(imgComposer.id)
+      await flushMicrotasks()
+      assert.equal(thumbReads.length, 0)
+
+      const composerThumbB64 = bytesToBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9, 0x01]))
+      pendingThumbs[0](composerThumbB64)
+      await inFlightLoad
+      await mounted.controller.settled()
+
+      assert.equal(mounted.controller.getState().imageAssets[imgComposer.id]?.status, 'ready')
+      assert.equal(
+        mounted.controller.getState().imageAssets[imgComposer.id]?.thumbUrl,
+        `data:image/jpeg;base64,${composerThumbB64}`
+      )
+      assert.equal(thumbReads.length, 0)
+      assert.equal(generateCalls.length, 1)
+      assert.deepEqual(thumbWrites, [{ id: imgComposer.id, dataB64: composerThumbB64 }])
+      assert.equal(observedStatuses[imgComposer.id].includes(undefined), false)
+      assert.equal(observedStatuses[imgComposer.id][0], 'loading')
+      assert.equal(observedStatuses[imgComposer.id].at(-1), 'ready')
+
+      // 2) Paste image into editing draft
+      await mounted.controller.startEdit('d-1')
+      const draftAddPromise = mounted.controller.addImagesToDraft('d-1', [
+        makeIncomingPng(768, 0x32, 800, 600)
+      ])
+      await draftAddPromise
+      await flushMicrotasks()
+
+      assert.equal(mounted.controller.getState().drafts.items[0].images?.length, 1)
+      assert.equal(mounted.controller.getState().imageAssets[imgDraft.id]?.status, 'loading')
+      assert.equal(thumbReads.length, 0, 'draft paste must not trigger early imageRead(thumb)')
+      assert.equal(generateCalls.length, 2)
+      assert.equal(pendingThumbs.length, 2)
+
+      // Explicit loadThumb while in-flight also reuses loadingThumbs
+      const draftInFlightLoad = mounted.controller.loadThumb(imgDraft.id)
+      await flushMicrotasks()
+      assert.equal(thumbReads.length, 0)
+
+      const draftThumbB64 = bytesToBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xd9, 0x02]))
+      pendingThumbs[1](draftThumbB64)
+      await draftInFlightLoad
+      await mounted.controller.settled()
+
+      assert.equal(mounted.controller.getState().imageAssets[imgDraft.id]?.status, 'ready')
+      assert.equal(
+        mounted.controller.getState().imageAssets[imgDraft.id]?.thumbUrl,
+        `data:image/jpeg;base64,${draftThumbB64}`
+      )
+      assert.equal(thumbReads.length, 0)
+      assert.equal(generateCalls.length, 2)
+      assert.deepEqual(thumbWrites, [
+        { id: imgComposer.id, dataB64: composerThumbB64 },
+        { id: imgDraft.id, dataB64: draftThumbB64 }
+      ])
+      assert.equal(observedStatuses[imgDraft.id].includes(undefined), false)
+      assert.equal(observedStatuses[imgDraft.id][0], 'loading')
+      assert.equal(observedStatuses[imgDraft.id].at(-1), 'ready')
+    } finally {
+      unsub()
+      await mounted.unmount()
+    }
+  })
+
+  test('Z-04: generateThumb returning null or throwing (sync/async) falls back cleanly to blob/data URL and never leaves tile stuck in loading', async () => {
+    const warnings: string[] = []
+    const origWarn = console.warn
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '))
+    }
+
+    const imgNull = makeSampleImage('1')
+    const imgAsyncThrow = makeSampleImage('2')
+    const imgSyncThrow = makeSampleImage('3')
+    const uploadQueue = [imgNull, imgAsyncThrow, imgSyncThrow]
+    let uploadIdx = 0
+    let genMode: 'null' | 'asyncThrow' | 'syncThrow' = 'null'
+    let thumbReadCalls = 0
+    let thumbWriteCalls = 0
+
+    try {
+      const mounted = await mountController({
+        storage: {
+          drafts: makeDraftsStorage([
+            makeDraft('d-1', 'fallback test', NOW - 3 * MIN, NOW - 2 * MIN)
+          ])
+        },
+        locale: 'en',
+        generateThumb: () => {
+          if (genMode === 'syncThrow') {
+            throw new Error('sync_canvas_boom')
+          }
+          if (genMode === 'asyncThrow') {
+            return Promise.reject(new Error('async_canvas_boom'))
+          }
+          return Promise.resolve(null)
+        },
+        requests: {
+          shown: { ok: true },
+          imageWrite: (input: { last: boolean }) => {
+            if (!input.last) return { ok: true }
+            return { ok: true, image: uploadQueue[uploadIdx++] }
+          },
+          imageRead: (input: { kind: string }) => {
+            if (input.kind === 'thumb') thumbReadCalls += 1
+            return { ok: false, reason: 'missing' }
+          },
+          thumbWrite: () => {
+            thumbWriteCalls += 1
+            return { ok: true }
+          }
+        }
+      })
+
+      const unsub = mounted.controller.subscribe((next) => {
+        for (const img of next.composerImages) {
+          if (next.imageAssets[img.id] === undefined) {
+            void mounted.controller.loadThumb(img.id)
+          }
+        }
+        for (const item of next.drafts.items) {
+          for (const img of item.images ?? []) {
+            if (next.imageAssets[img.id] === undefined) {
+              void mounted.controller.loadThumb(img.id)
+            }
+          }
+        }
+      })
+
+      try {
+        // 1) generateThumb returns null -> falls back to blob/data URL
+        genMode = 'null'
+        await mounted.controller.addImagesToComposer([makeIncomingPng(256, 0x41)])
+        await mounted.controller.settled()
+        const asset1 = mounted.controller.getState().imageAssets[imgNull.id]
+        assert.equal(asset1?.status, 'ready')
+        assert.ok(
+          asset1?.thumbUrl && (asset1.thumbUrl.startsWith('blob:') || asset1.thumbUrl.startsWith('data:')),
+          `expected blob/data fallback url, got ${String(asset1?.thumbUrl)}`
+        )
+
+        // 2) generateThumb rejects asynchronously (on draft) -> falls back to blob/data URL
+        genMode = 'asyncThrow'
+        await mounted.controller.startEdit('d-1')
+        await mounted.controller.addImagesToDraft('d-1', [makeIncomingPng(256, 0x42)])
+        await mounted.controller.settled()
+        const asset2 = mounted.controller.getState().imageAssets[imgAsyncThrow.id]
+        assert.equal(asset2?.status, 'ready')
+        assert.ok(
+          asset2?.thumbUrl && (asset2.thumbUrl.startsWith('blob:') || asset2.thumbUrl.startsWith('data:')),
+          `expected blob/data fallback url, got ${String(asset2?.thumbUrl)}`
+        )
+
+        // 3) generateThumb throws synchronously (on composer) -> falls back to blob/data URL
+        genMode = 'syncThrow'
+        await mounted.controller.addImagesToComposer([makeIncomingPng(256, 0x43)])
+        await mounted.controller.settled()
+        const asset3 = mounted.controller.getState().imageAssets[imgSyncThrow.id]
+        assert.equal(asset3?.status, 'ready')
+        assert.ok(
+          asset3?.thumbUrl && (asset3.thumbUrl.startsWith('blob:') || asset3.thumbUrl.startsWith('data:')),
+          `expected blob/data fallback url, got ${String(asset3?.thumbUrl)}`
+        )
+
+        assert.equal(thumbReadCalls, 0)
+        assert.equal(thumbWriteCalls, 0)
+      } finally {
+        unsub()
+        await mounted.unmount()
+      }
+    } finally {
+      console.warn = origWarn
+    }
+  })
+})

@@ -195,6 +195,56 @@ function formatExecError(error: ExecFileError | null | undefined): string {
 
 const SAFE_ERROR_CODE_REGEX = /^[A-Za-z0-9_.-]{1,64}$/
 
+export const CLIP_WRITE_REASON_ALLOWLIST = [
+  'invalid_args',
+  'invalid_image',
+  'tiff_failed',
+  'bitmap_failed',
+  'png_failed',
+  'pasteboard_item_failed',
+  'pasteboard_data_failed',
+  'pasteboard_unavailable',
+  'pasteboard_write_failed',
+  'jxa_type_error',
+  'jxa_syntax_error',
+  'jxa_ref_error',
+  'jxa_error'
+] as const
+
+export type ClipWriteReason = (typeof CLIP_WRITE_REASON_ALLOWLIST)[number]
+
+const CLIP_WRITE_REASON_SET = new Set<string>(CLIP_WRITE_REASON_ALLOWLIST)
+const CLIP_WRITE_REASON_PATTERN = CLIP_WRITE_REASON_ALLOWLIST.join('|')
+const CLIP_WRITE_ERROR_PREFIX_REGEX = new RegExp(`Error:\\s*(${CLIP_WRITE_REASON_PATTERN})\\b`)
+const CLIP_WRITE_WORD_REGEX = new RegExp(`\\b(${CLIP_WRITE_REASON_PATTERN})\\b`)
+
+export function extractClipWriteReason(stderr: string | undefined): string | null {
+  if (typeof stderr !== 'string' || stderr.length === 0) {
+    return null
+  }
+  const prefixed = CLIP_WRITE_ERROR_PREFIX_REGEX.exec(stderr)
+  if (prefixed && CLIP_WRITE_REASON_SET.has(prefixed[1])) {
+    return prefixed[1]
+  }
+  const direct = CLIP_WRITE_WORD_REGEX.exec(stderr)
+  if (direct && CLIP_WRITE_REASON_SET.has(direct[1])) {
+    return direct[1]
+  }
+  if (/\bTypeError\b/.test(stderr)) {
+    return 'jxa_type_error'
+  }
+  if (/\bSyntaxError\b/.test(stderr)) {
+    return 'jxa_syntax_error'
+  }
+  if (/\bReferenceError\b/.test(stderr)) {
+    return 'jxa_ref_error'
+  }
+  if (/execution error/i.test(stderr)) {
+    return 'jxa_error'
+  }
+  return null
+}
+
 function extractErrorCode(error: unknown, fallback: string): string {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as { code?: unknown }).code
@@ -673,9 +723,12 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
               maxBuffer: OSASCRIPT_MAX_BUFFER_BYTES,
               encoding: 'utf8'
             },
-            (error, stdout) => {
+            (error, stdout, stderr) => {
               if (error) {
-                orca.log(`imageCopy failed: ${formatExecError(error)}`)
+                const reason = extractClipWriteReason(stderr)
+                orca.log(
+                  `imageCopy failed: ${formatExecError(error)}${reason ? ` reason=${reason}` : ''}`
+                )
                 finish({ ok: false, reason: 'copy_failed' })
                 return
               }
@@ -689,7 +742,13 @@ export function createWorker(overrides?: Partial<WorkerDeps>): WorkerModuleInsta
                     'ok' in parsed &&
                     (parsed as { ok?: unknown }).ok === false
                   ) {
-                    orca.log('imageCopy failed: script_false')
+                    const rawReason =
+                      'reason' in parsed ? (parsed as { reason?: unknown }).reason : undefined
+                    const safeReason =
+                      typeof rawReason === 'string' && CLIP_WRITE_REASON_SET.has(rawReason)
+                        ? rawReason
+                        : 'script_false'
+                    orca.log(`imageCopy failed: reason=${safeReason}`)
                     finish({ ok: false, reason: 'copy_failed' })
                     return
                   }

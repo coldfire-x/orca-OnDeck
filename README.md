@@ -1,10 +1,10 @@
 # On Deck
 
-**On Deck**（`v0.3.2`）是一款运行在 Orca 右侧栏与底部状态栏的轻量化草稿停放插件。你可以在右侧栏 HTML 面板中原地撰写、粘贴或拖入图片并管理草稿，也可以通过状态栏右侧的 `✎ N on deck` 随时查看停放数量、最新草稿预览并一键打开面板。
+**On Deck**（`v0.3.3`）是一款运行在 Orca 右侧栏与底部状态栏的轻量化草稿停放插件。你可以在右侧栏 HTML 面板中原地撰写、粘贴或拖入图片并管理草稿，也可以通过状态栏右侧的 `✎ N on deck` 随时查看停放数量、最新草稿预览并一键打开面板。
 
 > **范围说明**：本插件仅提供「停放」与「复制」，**不会**自动发送消息给 agent，也**不会**向终端注入输入；操作结果仅在面板或状态栏内反馈，不发系统桌面通知。
 
-## 功能概览（v0.3.2）
+## 功能概览（v0.3.3）
 
 - **HTML 面板与原地编辑**：
   - 面板采用 `ui: "html"`、`whenHidden: "close"`，样式严格跟随 Orca 注入的 `--orca-*` 主题变量与 `light`/`dark` 类，自动适配浅色与深色主题，不自造颜色。
@@ -12,7 +12,7 @@
 - **界面语言跟随 Orca**：
   - 面板启动时等待 Orca 的 `hello` 握手（监听首个 `theme` 事件，最多等待 3 秒，**绝不使用** `navigator.language`），拿到真实的 `orca.locale` 后渲染面板并写入 `uiLocale`（schema `v: 2`）；若超时未收到 `hello`，面板回退英文且不写 `uiLocale`。
   - 后台 worker 仅认 `uiLocale` `v: 2`（忽略旧版 `v: 1`、系统 `LANG` 或 `Intl`），**在面板未打开同步之前固定回退为英文（`en`）**。
-  - 命令面板中的唯一命令名固定为英文 **`On Deck: Open`**（Orca manifest 不支持按语言切换命令标题）；`On Deck` 与 `N on deck` 保持原文不翻译。
+  - 命令面板中的唯一命令名固定为英文 **`On Deck: Open`**（Orca manifest 不支持按语言切换命令标题）；`On Deck` 与 `N on deck` 保持原文不翻译；中文以外的界面语言均显示英文。
 - **图片附件（面板）**：
   - **添加图片**：在顶部输入框或正在编辑的卡片中支持 `⌘V` 粘贴图片（以及拖入图片文件），自动按魔数校验 PNG / JPEG / GIF / WebP，经 `45 KiB` 上传分块（读取按 `512 KiB` 分块，上传节流每 10 秒 ≤ 100 条以适配 Orca HTML 面板 `64 KiB` 消息上限、`1 MiB` 返回上限与 `120 条 / 10 秒` 限速）传给 worker 落盘并按 `sha256` 去重；支持仅含图片的草稿。
   - **缩略图与大图查看**：面板用 Canvas 生成缩略图（`≤ 44 KiB`）并由 worker 持久化；查看态每卡展示最多 3 张缩略图与 `+N` 标记（编辑态展示全部，单张纯图草稿按比例完整预览最高约 `150 px`）。点击缩略图打开大图查看器，支持 `图片 i / n`、尺寸与体积显示、上一张 / 下一张、复制图片与「另存为…」（同步调用 `orca.files.saveAs`）。编辑态点击缩略图右上角 `✕` 可移除图片并支持单步撤销；若磁盘文件缺失，显示灰色「图片不见了」占位且不影响文字编辑与移除。
@@ -28,7 +28,7 @@
 - 点击后经 Orca CLI 打开右侧栏 On Deck 面板；约 1.5 秒未收到面板报到时短暂显示黄色「打不开 / Can't open」（5 秒），悬停末段「上次 … / Last …」记着这次结果直到 Orca 重启或面板成功打开。
 - **群聊房间说明**：官方 Orca 的群聊房间里无法打开右侧栏面板，请切换到工作区或一对一 bot 聊天再点击打开；`v0.3.2` 已移除状态栏「停放剪贴板」与「复制最新」按钮，**群聊房间里没有停放或复制入口**。
 
-## 权限、子进程与文件路径清单（v0.3.2）
+## 权限、子进程与文件路径清单（v0.3.3）
 
 > **⚠️ 明文存储提醒**：草稿与图片均明文存放在本机，请不要在草稿里放密码、token 或密钥。（Drafts and images are stored in plaintext locally; do not store passwords, tokens, or secrets in drafts.）
 
@@ -90,16 +90,16 @@
    orca plugin install /Users/xuepengfei/playgrounds/orca-OnDeck --json
    ```
 
-2. 核对版本为 `0.3.2`、运行模式为 `trusted-worker`、权限**仅有 `storage:own`**、贡献项为 HTML 面板 `drafts`（`src/panel/index.html`）、1 个命令（`ondeck.open` / `"On Deck: Open"`）与 1 个状态栏项（`count`）。
+2. 核对版本为 `0.3.3`、运行模式为 `trusted-worker`、权限**仅有 `storage:own`**、贡献项为 HTML 面板 `drafts`（`src/panel/index.html`）、1 个命令（`ondeck.open` / `"On Deck: Open"`）与 1 个状态栏项（`count`）。
 3. 确认后带指纹完成批准：
 
    ```sh
    orca plugin install /Users/xuepengfei/playgrounds/orca-OnDeck --approve <hash> --json
    ```
 
-### 更新到 v0.3.2
+### 更新到 v0.3.3
 
-内容指纹绑定版本、脚本、面板文件与权限，因此执行更新后需要主人针对新的 `v0.3.2` 指纹**重新批准一次**（声明权限仍仅有 `storage:own`）：
+内容指纹绑定版本、脚本、面板文件与权限，因此执行更新后需要主人针对新的 `v0.3.3` 指纹**重新批准一次**（声明权限仍仅有 `storage:own`）：
 
 ```sh
 orca plugin update local.on-deck
@@ -118,7 +118,7 @@ orca plugin update local.on-deck
 
 ## 安装后验证清单（F17、F9 ~ F14、F3）
 
-完成 `v0.3.2` 安装或更新后，请使用无害测试文字与空白截图按以下清单现场确认（测完清理）：
+完成 `v0.3.3` 安装或更新后，请使用无害测试文字与空白截图按以下清单现场确认（测完清理）：
 
 | 编号 | 检查项 | 操作步骤 | 预期结果 |
 | --- | --- | --- | --- |
