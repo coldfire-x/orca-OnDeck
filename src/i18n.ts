@@ -8,6 +8,52 @@ export type DraftActionKey =
   | 'undo'
   | 'restore'
 
+export interface StatusBarMessages {
+  readonly parkLabel: string
+  readonly copyLabel: string
+  readonly countOpenMissedLabel: string
+  readonly parkResultLabels: {
+    readonly parked: string
+    readonly duplicate: string
+    readonly noText: string
+    readonly tooLong: string
+    readonly failed: string
+  }
+  readonly copyResultLabels: {
+    readonly copied: string
+    readonly noDrafts: string
+    readonly failed: string
+  }
+  readonly lastLine: (time: string, detail: string) => string
+  readonly parkLast: {
+    readonly parked: (preview: string) => string
+    readonly duplicate: (ago: string) => string
+    readonly noText: string
+    readonly tooLong: (formattedLength: string, formattedMax: string) => string
+    readonly tooLarge: (formattedMax: string) => string
+    readonly readFailed: string
+    readonly saveFailed: string
+  }
+  readonly copyLast: {
+    readonly copied: (preview: string) => string
+    readonly noDrafts: string
+    readonly failed: string
+  }
+  readonly countOpenMissedLast: string
+  readonly parkTooltip: (lastLine?: string) => string
+  readonly copyTooltip: (
+    latest?: { preview: string; copiedAgo?: string } | null,
+    lastLine?: string
+  ) => string
+  readonly countTooltipWithDrafts: (
+    n: number,
+    latestPreview: string,
+    fallback?: boolean,
+    lastLine?: string
+  ) => string
+  readonly countTooltipEmpty: (fallback?: boolean, lastLine?: string) => string
+}
+
 export interface Messages {
   readonly locale: Locale
   readonly composerLabel: string
@@ -50,6 +96,7 @@ export interface Messages {
   readonly statusBarText: (n: number) => string
   readonly tooltipWithDrafts: (n: number, latestPreview: string, fallback?: boolean) => string
   readonly tooltipEmpty: (fallback?: boolean) => string
+  readonly statusBar: StatusBarMessages
 }
 
 export function resolveLocale(locale?: string | null): Locale {
@@ -61,6 +108,13 @@ export function resolveLocale(locale?: string | null): Locale {
 
 function formatStatusBarText(n: number): string {
   return n > 0 ? `${n} on deck` : ''
+}
+
+function appendOptionalLine(lines: string[], lastLine?: string): string {
+  if (lastLine !== undefined && lastLine.length > 0) {
+    lines.push(lastLine)
+  }
+  return lines.join('\n')
 }
 
 const ZH_MESSAGES: Messages = {
@@ -121,7 +175,85 @@ const ZH_MESSAGES: Messages = {
     [
       'On Deck · 还没有停放的草稿',
       fallback ? '在右侧栏点 ✎ 标签打开 On Deck' : '点击打开 On Deck'
-    ].join('\n')
+    ].join('\n'),
+  statusBar: {
+    parkLabel: '停放剪贴板',
+    copyLabel: '复制最新',
+    countOpenMissedLabel: '打不开',
+    parkResultLabels: {
+      parked: '已停放',
+      duplicate: '已停放过',
+      noText: '没有文字',
+      tooLong: '太长了',
+      failed: '停放失败'
+    },
+    copyResultLabels: {
+      copied: '已复制',
+      noDrafts: '没有草稿',
+      failed: '复制失败'
+    },
+    lastLine: (time, detail) => `上次 ${time}：${detail}`,
+    parkLast: {
+      parked: (preview) => `已停放「${preview}」。点回输入框继续打字`,
+      duplicate: (ago) => `这段已经在 On Deck 里了（${ago}停放），没有重复添加`,
+      noText: '剪贴板里没有文字（空的，或是图片、文件），没有停放',
+      tooLong: (formattedLength, formattedMax) =>
+        `剪贴板有 ${formattedLength} 字，草稿最多 ${formattedMax} 字；没有停放，剪贴板没动`,
+      tooLarge: (formattedMax) =>
+        `剪贴板超过 1 MB，草稿最多 ${formattedMax} 字；没有停放，剪贴板没动`,
+      readFailed: '没读到剪贴板。剪贴板里的文字还在，可以再点一次',
+      saveFailed: '没存上。剪贴板里的文字还在，可以再点一次'
+    },
+    copyLast: {
+      copied: (preview) => `已复制「${preview}」。先点回输入框，再按 ⌘V`,
+      noDrafts: '还没有停放的草稿，没有复制',
+      failed: '没能写进剪贴板。到工作区或一对一 bot 聊天打开 On Deck，在面板里手动复制'
+    },
+    countOpenMissedLast: '没打开面板。群聊房间里打不开，请到工作区或一对一 bot 聊天里点',
+    parkTooltip: (lastLine) =>
+      appendOptionalLine(
+        [
+          '停放剪贴板里的文字',
+          '先在输入框里剪切（⌘A 再 ⌘X），再点这里',
+          '不会清空剪贴板；点完再点回输入框'
+        ],
+        lastLine
+      ),
+    copyTooltip: (latest, lastLine) =>
+      appendOptionalLine(
+        [
+          '复制最新一条',
+          latest
+            ? latest.copiedAgo
+              ? `「${latest.preview}」 · 已复制过 ${latest.copiedAgo}`
+              : `「${latest.preview}」`
+            : '还没有停放的草稿',
+          '复制后先点回输入框，再按 ⌘V'
+        ],
+        lastLine
+      ),
+    countTooltipWithDrafts: (n, latestPreview, fallback = false, lastLine) =>
+      appendOptionalLine(
+        [
+          `${n} 条草稿停放中`,
+          `最新：${latestPreview}`,
+          fallback ? '在右侧栏点 ✎ 标签打开 On Deck' : '点击打开 On Deck',
+          '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；',
+          '复制、停放用左边两个按钮'
+        ],
+        lastLine
+      ),
+    countTooltipEmpty: (fallback = false, lastLine) =>
+      appendOptionalLine(
+        [
+          'On Deck · 还没有停放的草稿',
+          fallback ? '在右侧栏点 ✎ 标签打开 On Deck' : '点击打开 On Deck',
+          '群聊房间里打不开：请到工作区或一对一 bot 聊天里点；',
+          '复制、停放用左边两个按钮'
+        ],
+        lastLine
+      )
+  }
 }
 
 const EN_MESSAGES: Messages = {
@@ -184,7 +316,86 @@ const EN_MESSAGES: Messages = {
     [
       'On Deck · No parked drafts yet',
       fallback ? 'Click the ✎ tab in the right sidebar to open On Deck' : 'Click to open On Deck'
-    ].join('\n')
+    ].join('\n'),
+  statusBar: {
+    parkLabel: 'Park clipboard',
+    copyLabel: 'Copy latest',
+    countOpenMissedLabel: "Can't open",
+    parkResultLabels: {
+      parked: 'Parked',
+      duplicate: 'Already parked',
+      noText: 'No text',
+      tooLong: 'Too long',
+      failed: 'Park failed'
+    },
+    copyResultLabels: {
+      copied: 'Copied',
+      noDrafts: 'No drafts',
+      failed: 'Copy failed'
+    },
+    lastLine: (time, detail) => `Last ${time}: ${detail}`,
+    parkLast: {
+      parked: (preview) => `Parked "${preview}". Click back into your input box to keep typing`,
+      duplicate: (ago) => `Already in On Deck (parked ${ago}); not added again`,
+      noText: 'No text in clipboard (empty, image, or file); nothing parked',
+      tooLong: (formattedLength, formattedMax) =>
+        `Clipboard has ${formattedLength} chars, max draft is ${formattedMax}; nothing parked and clipboard unchanged`,
+      tooLarge: (formattedMax) =>
+        `Clipboard exceeds 1 MB, max draft is ${formattedMax} chars; nothing parked and clipboard unchanged`,
+      readFailed: 'Could not read clipboard. Your clipboard text is still there; try clicking again',
+      saveFailed: 'Could not save. Your clipboard text is still there; try clicking again'
+    },
+    copyLast: {
+      copied: (preview) => `Copied "${preview}". Click back into your input box, then press ⌘V`,
+      noDrafts: 'No parked drafts yet; nothing copied',
+      failed: 'Could not copy to clipboard. Open On Deck in a workspace or 1:1 bot chat to copy manually'
+    },
+    countOpenMissedLast:
+      'Panel did not open. Cannot open in group rooms; click in a workspace or 1:1 bot chat',
+    parkTooltip: (lastLine) =>
+      appendOptionalLine(
+        [
+          'Park text from clipboard',
+          'Cut in your input box first (⌘A then ⌘X), then click here',
+          'Clipboard is kept intact; click back into your input box afterward'
+        ],
+        lastLine
+      ),
+    copyTooltip: (latest, lastLine) =>
+      appendOptionalLine(
+        [
+          'Copy latest draft',
+          latest
+            ? latest.copiedAgo
+              ? `"${latest.preview}" · Copied ${latest.copiedAgo}`
+              : `"${latest.preview}"`
+            : 'No parked drafts yet',
+          'Click back into your input box, then press ⌘V'
+        ],
+        lastLine
+      ),
+    countTooltipWithDrafts: (n, latestPreview, fallback = false, lastLine) =>
+      appendOptionalLine(
+        [
+          `${n} ${n === 1 ? 'draft' : 'drafts'} parked`,
+          `Latest: ${latestPreview}`,
+          fallback ? 'Click the ✎ tab in the right sidebar to open On Deck' : 'Click to open On Deck',
+          'Cannot open in group rooms: click in a workspace or 1:1 bot chat;',
+          'use the two buttons on the left to copy or park'
+        ],
+        lastLine
+      ),
+    countTooltipEmpty: (fallback = false, lastLine) =>
+      appendOptionalLine(
+        [
+          'On Deck · No parked drafts yet',
+          fallback ? 'Click the ✎ tab in the right sidebar to open On Deck' : 'Click to open On Deck',
+          'Cannot open in group rooms: click in a workspace or 1:1 bot chat;',
+          'use the two buttons on the left to copy or park'
+        ],
+        lastLine
+      )
+  }
 }
 
 export function getMessages(locale?: string | null): Messages {
@@ -216,4 +427,12 @@ export function formatRelativeTime(
   }
   const days = Math.floor(diffMs / MS_PER_DAY)
   return lang === 'zh' ? `${days} 天前` : `${days}d ago`
+}
+
+export function formatClockTime(timestamp: number): string {
+  if (!Number.isFinite(timestamp)) return '00:00'
+  const date = new Date(timestamp)
+  const hours = String(date.getHours()).padStart(2, '0')
+  const minutes = String(date.getMinutes()).padStart(2, '0')
+  return `${hours}:${minutes}`
 }
