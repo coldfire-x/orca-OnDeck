@@ -1,13 +1,20 @@
 export const STORAGE_KEY_COMPOSE = 'compose' as const
 export const STORAGE_KEY_DRAFTS = 'drafts' as const
+export const STORAGE_KEY_UI_LOCALE = 'uiLocale' as const
+export const INBOX_KEY_PREFIX = 'inbox.' as const
 export const SCHEMA_VERSION = 1 as const
 export const MAX_DRAFT_LENGTH = 5000
+export const MAX_CLIPBOARD_BYTES = 1048576
 export const MAX_DELETED_ITEMS = 20
 export const COPY_PREVIEW_CHARS = 14
 export const TOOLTIP_PREVIEW_CHARS = 24
 export const PREVIEW_MAX_LINES = 3
 export const PREVIEW_MAX_CHARS = 80
 export const FIRST_LINE_PREVIEW_CHARS = 40
+export const RESULT_MS_OK = 3000
+export const RESULT_MS_WARN = 6000
+export const OPEN_MISS_MS = 5000
+export const PANEL_SHOWN_WAIT_MS = 1500
 
 export interface ComposeData {
   v: 1
@@ -35,6 +42,40 @@ export interface DraftsData {
   items: DraftItem[]
   deleted: DeletedDraftItem[]
 }
+
+export interface UiLocaleData {
+  v: 1
+  locale: string
+}
+
+export interface InboxParkOp {
+  v: 1
+  op: 'park'
+  id: string
+  text: string
+  at: number
+}
+
+export interface InboxCopiedOp {
+  v: 1
+  op: 'copied'
+  id: string
+  text: string
+  at: number
+}
+
+export type InboxOp = InboxParkOp | InboxCopiedOp
+
+export interface InboxEntry {
+  key: string
+  op: InboxOp
+}
+
+export type ParkDecision =
+  | { kind: 'no_text' }
+  | { kind: 'too_long'; length: number; max: number }
+  | { kind: 'duplicate'; existing: DraftItem }
+  | { kind: 'park'; text: string }
 
 export type ParseResult<T> =
   | { status: 'empty'; data: T }
@@ -290,6 +331,77 @@ export function parseDrafts(raw: unknown): ParseResult<DraftsData> {
 }
 
 /**
+ * Validates raw storage data for `uiLocale`.
+ * - `undefined` => `{ status: 'empty', data: { v: 1, locale: '' } }`.
+ * - `{ v: 1, locale }` with non-empty string `locale` => `{ status: 'ok', data }`.
+ * - Any other value => `{ status: 'corrupt', raw, fallback }`.
+ */
+export function parseUiLocale(raw: unknown): ParseResult<UiLocaleData> {
+  if (raw === undefined) {
+    return { status: 'empty', data: { v: SCHEMA_VERSION, locale: '' } }
+  }
+  if (
+    isPlainRecord(raw) &&
+    raw.v === SCHEMA_VERSION &&
+    typeof raw.locale === 'string' &&
+    raw.locale.trim().length > 0
+  ) {
+    return {
+      status: 'ok',
+      data: {
+        v: SCHEMA_VERSION,
+        locale: raw.locale
+      }
+    }
+  }
+  return {
+    status: 'corrupt',
+    raw,
+    fallback: { v: SCHEMA_VERSION, locale: '' }
+  }
+}
+
+export function isInboxKey(key: string): boolean {
+  return key.startsWith(INBOX_KEY_PREFIX)
+}
+
+export function makeInboxKey(at: number, id: string): string {
+  return `${INBOX_KEY_PREFIX}${Math.trunc(at)}-${id}`
+}
+
+/**
+ * Strictly validates an `inbox.*` operation record without throwing.
+ * Returns `null` for any malformed or unsupported value.
+ */
+export function parseInboxOp(raw: unknown): InboxOp | null {
+  if (!isPlainRecord(raw)) return null
+  if (raw.v !== SCHEMA_VERSION) return null
+  if (raw.op !== 'park' && raw.op !== 'copied') return null
+  if (typeof raw.id !== 'string' || raw.id.length === 0) return null
+  if (typeof raw.text !== 'string') return null
+  if (!isFiniteNumber(raw.at)) return null
+
+  if (raw.op === 'park') {
+    if (!canPark(raw.text)) return null
+    return {
+      v: SCHEMA_VERSION,
+      op: 'park',
+      id: raw.id,
+      text: raw.text,
+      at: raw.at
+    }
+  }
+
+  return {
+    v: SCHEMA_VERSION,
+    op: 'copied',
+    id: raw.id,
+    text: raw.text,
+    at: raw.at
+  }
+}
+
+/**
  * Builds a deterministic backup storage key:
  * `<baseKey>.backup.<timestamp>` (or `<baseKey>.backup.<timestamp>.<seq>` when `seq > 0`).
  */
@@ -324,13 +436,26 @@ export function nextUniqueBackupKey(
   }
 }
 
+function stripTrailingWhitespace(text: string): string {
+  return text.replace(/\s+$/, '')
+}
+
 export function canPark(text: string): boolean {
   return text.trim().length > 0
 }
 
 /**
- * Clamps text to at most `max` grapheme clusters without splitting surrogate pairs,
- * ZWJ emoji sequences, or combining marks.
+ * Counts draft length in UTF-16 code units (`text.length`), matching HTML
+ * Textarea `maxLength` and v0.2 spec §15.
+ */
+export function countChars(text: string): number {
+  return text.length
+}
+
+/**
+ * Clamps text to at most `max` UTF-16 code units while stepping back to the
+ * nearest grapheme cluster boundary so surrogate pairs, ZWJ emoji sequences,
+ * and combining marks are never split.
  */
 export function clampText(text: string, max: number = MAX_DRAFT_LENGTH): string {
   if (max <= 0 || text.length === 0) return ''
@@ -338,35 +463,34 @@ export function clampText(text: string, max: number = MAX_DRAFT_LENGTH): string 
 
   const segmenter = getGraphemeSegmenter()
   if (segmenter) {
-    let count = 0
+    let endIndex = 0
     for (const part of segmenter.segment(text)) {
-      if (count === max) {
-        return text.slice(0, part.index)
+      const nextEnd = part.index + part.segment.length
+      if (nextEnd > max) {
+        return text.slice(0, endIndex)
       }
-      count += 1
+      endIndex = nextEnd
     }
     return text
   }
 
-  let count = 0
   let endIndex = 0
   for (const cp of text) {
-    if (count === max) {
+    const nextEnd = endIndex + cp.length
+    if (nextEnd > max) {
       return text.slice(0, endIndex)
     }
-    count += 1
-    endIndex += cp.length
+    endIndex = nextEnd
   }
   return text
 }
 
 /**
  * Strips ONLY trailing whitespace, preserving leading whitespace and internal newlines,
- * and clamps to `MAX_DRAFT_LENGTH`.
+ * and clamps to `MAX_DRAFT_LENGTH` UTF-16 code units.
  */
 export function normalizeParkText(text: string): string {
-  const stripped = text.replace(/\s+$/, '')
-  return clampText(stripped, MAX_DRAFT_LENGTH)
+  return clampText(stripTrailingWhitespace(text), MAX_DRAFT_LENGTH)
 }
 
 function generateDraftId(drafts: DraftsData, now: number): string {
@@ -645,6 +769,118 @@ export function getLatestDraft(drafts: DraftsData): DraftItem | undefined {
   return latest
 }
 
+/**
+ * Picks the latest parked draft by highest `parkedAt` (NOT `updatedAt`).
+ * Returns `null` when `view.items` is empty, even if `view.deleted` is non-empty.
+ */
+export function pickLatest(view: DraftsData): DraftItem | null {
+  const latest = getLatestDraft(view)
+  return latest ? cloneDraftItem(latest) : null
+}
+
+/**
+ * Pure, idempotent merge of worker `inbox.*` operations onto `drafts`.
+ * Sorts entries by `op.at` ascending, tie-breaking by `key` ascending.
+ * - `park`: skips if `id` already exists in `items` or `deleted`; otherwise inserts
+ *   into `items` maintaining descending `parkedAt` order.
+ * - `copied`: updates `copiedAt = max(existing, op.at)` only when an item in `items`
+ *   matches both `id` and exact `text`; otherwise skips silently.
+ */
+export function applyInbox(drafts: DraftsData, entries: readonly InboxEntry[]): DraftsData {
+  const items = drafts.items.map(cloneDraftItem)
+  const deleted = drafts.deleted.map(cloneDeletedItem)
+
+  if (entries.length === 0) {
+    return { v: SCHEMA_VERSION, items, deleted }
+  }
+
+  const knownIds = new Set<string>()
+  for (const item of items) {
+    knownIds.add(item.id)
+  }
+  for (const item of deleted) {
+    knownIds.add(item.id)
+  }
+
+  const sorted = [...entries].sort((a, b) => {
+    if (a.op.at !== b.op.at) {
+      return a.op.at - b.op.at
+    }
+    if (a.key < b.key) return -1
+    if (a.key > b.key) return 1
+    return 0
+  })
+
+  for (const entry of sorted) {
+    const { op } = entry
+    if (op.op === 'park') {
+      if (knownIds.has(op.id)) {
+        continue
+      }
+      const newItem: DraftItem = {
+        id: op.id,
+        text: op.text,
+        parkedAt: op.at,
+        updatedAt: op.at
+      }
+      let insertIndex = items.findIndex((existing) => existing.parkedAt <= newItem.parkedAt)
+      if (insertIndex === -1) {
+        insertIndex = items.length
+      }
+      items.splice(insertIndex, 0, newItem)
+      knownIds.add(op.id)
+    } else if (op.op === 'copied') {
+      const target = items.find((item) => item.id === op.id && item.text === op.text)
+      if (target) {
+        target.copiedAt =
+          target.copiedAt !== undefined ? Math.max(target.copiedAt, op.at) : op.at
+      }
+    }
+  }
+
+  return {
+    v: SCHEMA_VERSION,
+    items,
+    deleted
+  }
+}
+
+/**
+ * Evaluates clipboard text for status-bar parking against the current merged view.
+ * Strips ONLY trailing whitespace (same rule as panel), checks UTF-16 length without
+ * truncating, and checks for exact duplicates in `view.items` (ignoring `view.deleted`).
+ */
+export function decidePark(view: DraftsData, clipboardText: string): ParkDecision {
+  const trimmed = stripTrailingWhitespace(clipboardText)
+  if (trimmed.length === 0) {
+    return { kind: 'no_text' }
+  }
+
+  const length = countChars(trimmed)
+  if (length > MAX_DRAFT_LENGTH) {
+    return { kind: 'too_long', length, max: MAX_DRAFT_LENGTH }
+  }
+
+  const existing = view.items.find((item) => item.text === trimmed)
+  if (existing) {
+    return { kind: 'duplicate', existing: cloneDraftItem(existing) }
+  }
+
+  return { kind: 'park', text: trimmed }
+}
+
+/**
+ * Formats an integer/number with comma thousands separators independent of system locale
+ * (e.g. `12000` -> `'12,000'`, `5000` -> `'5,000'`).
+ */
+export function formatNumber(n: number): string {
+  if (!Number.isFinite(n)) return String(n)
+  const sign = n < 0 ? '-' : ''
+  const [intPart, fracPart] = Math.abs(n).toString().split('.')
+  const withCommas = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  return fracPart !== undefined ? `${sign}${withCommas}.${fracPart}` : `${sign}${withCommas}`
+}
+
 export function getCopyText(item: DraftItem): string {
   return item.text
 }
@@ -684,7 +920,10 @@ export function getCardPreview(text: string): CardPreview {
   }
 
   const candidate = exceedsLines ? lines.slice(0, PREVIEW_MAX_LINES).join('\n') : text
-  const clamped = clampText(candidate, PREVIEW_MAX_CHARS).replace(/\s+$/, '')
+  const clamped = splitGraphemes(candidate)
+    .slice(0, PREVIEW_MAX_CHARS)
+    .join('')
+    .replace(/\s+$/, '')
   return {
     preview: `${clamped}…`,
     isTruncated: true

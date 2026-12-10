@@ -1,42 +1,59 @@
 import { assert, describe, test } from 'orca/testing'
 import {
   COPY_PREVIEW_CHARS,
+  INBOX_KEY_PREFIX,
+  MAX_CLIPBOARD_BYTES,
   MAX_DELETED_ITEMS,
   MAX_DRAFT_LENGTH,
+  OPEN_MISS_MS,
+  PANEL_SHOWN_WAIT_MS,
   PREVIEW_MAX_CHARS,
   PREVIEW_MAX_LINES,
+  RESULT_MS_OK,
+  RESULT_MS_WARN,
   SCHEMA_VERSION,
   STORAGE_KEY_COMPOSE,
   STORAGE_KEY_DRAFTS,
+  STORAGE_KEY_UI_LOCALE,
   TOOLTIP_PREVIEW_CHARS,
+  applyInbox,
   canPark,
   clampText,
   clearCopiedDrafts,
   cloneDrafts,
+  countChars,
   countCopied,
   countParked,
   createCompose,
   createEmptyCompose,
   createEmptyDrafts,
+  decidePark,
   deleteDraft,
   editDraft,
   finishEditDraft,
+  formatNumber,
   getCardPreview,
   getCopyText,
   getFirstLinePreview,
   getLatestDraft,
+  isInboxKey,
   makeBackupKey,
+  makeInboxKey,
   markCopied,
   nextUniqueBackupKey,
   normalizeParkText,
   parkDraft,
   parseCompose,
   parseDrafts,
+  parseInboxOp,
+  parseUiLocale,
+  pickLatest,
   restoreDeleted,
   truncatePreview,
   undoDrafts,
   type DraftItem,
-  type DraftsData
+  type DraftsData,
+  type InboxEntry
 } from './model'
 
 function hasLoneSurrogate(value: string): boolean {
@@ -509,10 +526,11 @@ describe('On Deck data model (U-01 ~ U-24)', () => {
     assert.equal(comb14, `${'e\u0301'.repeat(14)}…`)
   })
 
-  test('U-18: 5,000-char limit keeps 5,000 intact and clamps 5,001 without splitting surrogate pairs or ZWJ', () => {
+  test('U-18: 5,000 UTF-16 unit limit keeps 5,000 intact and clamps 5,001 at grapheme boundary without splitting surrogate pairs or ZWJ', () => {
     const exact5000 = '中'.repeat(MAX_DRAFT_LENGTH)
     const over5001 = '中'.repeat(MAX_DRAFT_LENGTH + 1)
 
+    assert.equal(countChars(exact5000), MAX_DRAFT_LENGTH)
     assert.equal(clampText(exact5000).length, MAX_DRAFT_LENGTH)
     assert.equal(clampText(over5001).length, MAX_DRAFT_LENGTH)
     assert.equal(createCompose(exact5000, 1000).text, exact5000)
@@ -525,17 +543,33 @@ describe('On Deck data model (U-01 ~ U-24)', () => {
     const edited = editDraft(parked.drafts, 'id-long', over5001, 2000)
     assert.equal(edited.items[0].text.length, MAX_DRAFT_LENGTH)
 
-    // Surrogate pair at boundary (4999 'a' + '😀' + 'x' = 5001 graphemes -> 4999 'a' + '😀')
-    const emojiBoundary = `${'a'.repeat(MAX_DRAFT_LENGTH - 1)}😀x`
-    const clampedEmoji = clampText(emojiBoundary)
-    assert.equal(clampedEmoji, `${'a'.repeat(MAX_DRAFT_LENGTH - 1)}😀`)
-    assert.equal(hasLoneSurrogate(clampedEmoji), false)
+    // Surrogate pair at UTF-16 boundary: 4999 'a' + '😀' (2 UTF-16 units) = 5001 > 5000 -> steps back to 4999 'a'
+    const emojiOverflow = `${'a'.repeat(MAX_DRAFT_LENGTH - 1)}😀x`
+    const clampedEmojiOverflow = clampText(emojiOverflow)
+    assert.equal(clampedEmojiOverflow, 'a'.repeat(MAX_DRAFT_LENGTH - 1))
+    assert.ok(clampedEmojiOverflow.length <= MAX_DRAFT_LENGTH)
+    assert.equal(hasLoneSurrogate(clampedEmojiOverflow), false)
 
-    // ZWJ emoji at boundary (4999 'a' + '👩‍💻' + 'x' = 5001 graphemes -> 4999 'a' + '👩‍💻')
-    const zwjBoundary = `${'a'.repeat(MAX_DRAFT_LENGTH - 1)}👩‍💻x`
-    const clampedZwj = clampText(zwjBoundary)
-    assert.equal(clampedZwj, `${'a'.repeat(MAX_DRAFT_LENGTH - 1)}👩‍💻`)
-    assert.equal(hasLoneSurrogate(clampedZwj), false)
+    // Surrogate pair fitting exactly at 5000 UTF-16 units: 4998 'a' + '😀' = 5000 -> kept intact
+    const emojiExact = `${'a'.repeat(MAX_DRAFT_LENGTH - 2)}😀x`
+    const clampedEmojiExact = clampText(emojiExact)
+    assert.equal(clampedEmojiExact, `${'a'.repeat(MAX_DRAFT_LENGTH - 2)}😀`)
+    assert.equal(clampedEmojiExact.length, MAX_DRAFT_LENGTH)
+    assert.equal(hasLoneSurrogate(clampedEmojiExact), false)
+
+    // ZWJ emoji ('👩‍💻' = 5 UTF-16 units) straddling boundary -> steps back to grapheme boundary
+    const zwjOverflow = `${'a'.repeat(MAX_DRAFT_LENGTH - 2)}👩‍💻x`
+    const clampedZwjOverflow = clampText(zwjOverflow)
+    assert.equal(clampedZwjOverflow, 'a'.repeat(MAX_DRAFT_LENGTH - 2))
+    assert.ok(clampedZwjOverflow.length <= MAX_DRAFT_LENGTH)
+    assert.equal(hasLoneSurrogate(clampedZwjOverflow), false)
+
+    // ZWJ emoji fitting exactly at 5000 UTF-16 units: 4995 'a' + '👩‍💻' (5) = 5000 -> kept intact
+    const zwjExact = `${'a'.repeat(MAX_DRAFT_LENGTH - 5)}👩‍💻x`
+    const clampedZwjExact = clampText(zwjExact)
+    assert.equal(clampedZwjExact, `${'a'.repeat(MAX_DRAFT_LENGTH - 5)}👩‍💻`)
+    assert.equal(clampedZwjExact.length, MAX_DRAFT_LENGTH)
+    assert.equal(hasLoneSurrogate(clampedZwjExact), false)
   })
 
   test('U-19: parseDrafts classifies all invalid shapes as corrupt without throwing', () => {
@@ -707,5 +741,345 @@ describe('On Deck data model (U-01 ~ U-24)', () => {
     // Recently deleted first-line preview
     assert.equal(getFirstLinePreview('\n\n  第一行内容  \n第二行'), '第一行内容')
     assert.equal(getFirstLinePreview('x'.repeat(50), 10), `${'x'.repeat(10)}…`)
+  })
+})
+
+describe('On Deck v0.2 data model (U2-01 ~ U2-11)', () => {
+  test('v0.2 constants, key helpers, parseUiLocale, and parseInboxOp match technical spec', () => {
+    assert.equal(STORAGE_KEY_UI_LOCALE, 'uiLocale')
+    assert.equal(INBOX_KEY_PREFIX, 'inbox.')
+    assert.equal(MAX_CLIPBOARD_BYTES, 1_048_576)
+    assert.equal(RESULT_MS_OK, 3000)
+    assert.equal(RESULT_MS_WARN, 6000)
+    assert.equal(OPEN_MISS_MS, 5000)
+    assert.equal(PANEL_SHOWN_WAIT_MS, 1500)
+
+    assert.equal(isInboxKey('inbox.1000-d1'), true)
+    assert.equal(isInboxKey('inbox.'), true)
+    assert.equal(isInboxKey('drafts'), false)
+    assert.equal(isInboxKey('my.inbox.1'), false)
+    assert.equal(makeInboxKey(1700000000123.9, 'p-1'), 'inbox.1700000000123-p-1')
+
+    // parseUiLocale
+    assert.deepEqual(parseUiLocale(undefined), { status: 'empty', data: { v: 1, locale: '' } })
+    assert.deepEqual(parseUiLocale({ v: 1, locale: 'zh-CN' }), {
+      status: 'ok',
+      data: { v: 1, locale: 'zh-CN' }
+    })
+    assert.deepEqual(parseUiLocale({ v: 1, locale: 'en' }), {
+      status: 'ok',
+      data: { v: 1, locale: 'en' }
+    })
+    for (const bad of [null, 'x', 42, [], { v: 9, locale: 'en' }, { v: 1 }, { v: 1, locale: '' }, { v: 1, locale: '  ' }]) {
+      const res = parseUiLocale(bad)
+      assert.equal(res.status, 'corrupt', `expected corrupt uiLocale for ${JSON.stringify(bad)}`)
+    }
+
+    // parseInboxOp valid
+    assert.deepEqual(
+      parseInboxOp({ v: 1, op: 'park', id: 'd-1', text: 'hello', at: 1000, extra: 'ignored' }),
+      { v: 1, op: 'park', id: 'd-1', text: 'hello', at: 1000 }
+    )
+    assert.deepEqual(
+      parseInboxOp({ v: 1, op: 'copied', id: 'd-1', text: 'hello', at: 2000 }),
+      { v: 1, op: 'copied', id: 'd-1', text: 'hello', at: 2000 }
+    )
+
+    // parseInboxOp invalid (never throws)
+    const invalidOps: unknown[] = [
+      undefined,
+      null,
+      'park',
+      123,
+      [],
+      { v: 2, op: 'park', id: 'd-1', text: 'hello', at: 1000 },
+      { v: 1, op: 'delete', id: 'd-1', text: 'hello', at: 1000 },
+      { v: 1, op: 'park', id: '', text: 'hello', at: 1000 },
+      { v: 1, op: 'park', id: 'd-1', text: '', at: 1000 },
+      { v: 1, op: 'park', id: 'd-1', text: '   \n', at: 1000 },
+      { v: 1, op: 'park', id: 'd-1', text: 42, at: 1000 },
+      { v: 1, op: 'park', id: 'd-1', text: 'hello', at: Number.NaN },
+      { v: 1, op: 'copied', id: 'd-1', text: 'hello', at: Number.POSITIVE_INFINITY },
+      { v: 1, op: 'copied', id: 'd-1', text: 'hello' }
+    ]
+    for (const raw of invalidOps) {
+      assert.equal(parseInboxOp(raw), null, `expected null for ${JSON.stringify(raw)}`)
+    }
+  })
+
+  test('U2-01: decidePark trims trailing whitespace and applyInbox parks idempotently, skipping existing/deleted ids', () => {
+    let drafts = createEmptyDrafts()
+    drafts = parkDraft(drafts, 'older', 1000, 'd-1').drafts
+    drafts = parkDraft(drafts, 'newer', 2000, 'd-2').drafts
+    drafts = deleteDraft(
+      parkDraft(drafts, 'removed', 1500, 'd-del').drafts,
+      'd-del',
+      2500
+    ).drafts
+
+    const decision = decidePark(drafts, 'abc  \n')
+    assert.deepEqual(decision, { kind: 'park', text: 'abc' })
+
+    const at = 3000
+    const entry: InboxEntry = {
+      key: makeInboxKey(at, 'd-3'),
+      op: { v: 1, op: 'park', id: 'd-3', text: decision.kind === 'park' ? decision.text : '', at }
+    }
+
+    const beforeSnapshot = cloneDrafts(drafts)
+    const once = applyInbox(drafts, [entry])
+    // Original drafts is not mutated
+    assert.deepEqual(drafts, beforeSnapshot)
+
+    // New item at index 0 with exact same shape as panel parkDraft (no copiedAt)
+    assert.equal(once.items.length, 3)
+    assert.deepEqual(once.items[0], {
+      id: 'd-3',
+      text: 'abc',
+      parkedAt: at,
+      updatedAt: at
+    })
+    assert.equal('copiedAt' in once.items[0], false)
+    assert.deepEqual(
+      once.items.map((item) => item.id),
+      ['d-3', 'd-2', 'd-1']
+    )
+
+    // Idempotent: applying the same entries twice yields deep-equal state
+    const twice = applyInbox(once, [entry])
+    assert.deepEqual(twice, once)
+
+    // Park with id already in items OR deleted is skipped
+    const skipped = applyInbox(once, [
+      { key: makeInboxKey(4000, 'd-2'), op: { v: 1, op: 'park', id: 'd-2', text: 'dup-id', at: 4000 } },
+      { key: makeInboxKey(4001, 'd-del'), op: { v: 1, op: 'park', id: 'd-del', text: 'deleted-id', at: 4001 } }
+    ])
+    assert.deepEqual(skipped, once)
+
+    // Middle-timestamp park inserts in parkedAt descending order; same-ms tie-breaks deterministically by key
+    const ordered = applyInbox(once, [
+      { key: 'inbox.1500-b', op: { v: 1, op: 'park', id: 'mid-b', text: 'mid b', at: 1500 } },
+      { key: 'inbox.1500-a', op: { v: 1, op: 'park', id: 'mid-a', text: 'mid a', at: 1500 } }
+    ])
+    assert.deepEqual(
+      ordered.items.map((item) => item.id),
+      ['d-3', 'd-2', 'mid-b', 'mid-a', 'd-1']
+    )
+  })
+
+  test('U2-02: decidePark returns no_text for empty or whitespace-only clipboard without changing drafts', () => {
+    const drafts = parkDraft(createEmptyDrafts(), 'existing', 1000, 'd-1').drafts
+    const snapshot = cloneDrafts(drafts)
+
+    for (const raw of ['', '   ', '\n\t', ' \r\n\t ']) {
+      assert.deepEqual(decidePark(drafts, raw), { kind: 'no_text' })
+    }
+    assert.deepEqual(drafts, snapshot)
+  })
+
+  test('U2-03: decidePark checks UTF-16 length AFTER stripping trailing whitespace without truncating', () => {
+    const empty = createEmptyDrafts()
+    const exact5000 = 'a'.repeat(MAX_DRAFT_LENGTH)
+    const over5001 = 'a'.repeat(MAX_DRAFT_LENGTH + 1)
+    const exactWithTrailing = `${exact5000}${' '.repeat(100)}\n\t`
+
+    assert.deepEqual(decidePark(empty, exact5000), { kind: 'park', text: exact5000 })
+    assert.deepEqual(decidePark(empty, over5001), {
+      kind: 'too_long',
+      length: MAX_DRAFT_LENGTH + 1,
+      max: MAX_DRAFT_LENGTH
+    })
+    assert.deepEqual(decidePark(empty, exactWithTrailing), { kind: 'park', text: exact5000 })
+  })
+
+  test('U2-04: UTF-16 counting for emoji, grapheme-safe clampText on surrogate/ZWJ/combining, and no read-truncation of v0.1.0 items', () => {
+    const empty = createEmptyDrafts()
+    const emoji2600 = '😀'.repeat(2600) // 5200 UTF-16 units
+    const emoji2500 = '😀'.repeat(2500) // 5000 UTF-16 units
+
+    assert.equal(countChars(emoji2600), 5200)
+    assert.equal(countChars(emoji2500), 5000)
+
+    assert.deepEqual(decidePark(empty, emoji2600), {
+      kind: 'too_long',
+      length: 5200,
+      max: MAX_DRAFT_LENGTH
+    })
+    assert.deepEqual(decidePark(empty, emoji2500), {
+      kind: 'park',
+      text: emoji2500
+    })
+
+    // clampText on 4999 'a' + '😀' + 'x' -> 4999 'a' (no lone surrogate)
+    const surr = clampText(`${'a'.repeat(4999)}😀x`)
+    assert.equal(surr, 'a'.repeat(4999))
+    assert.equal(hasLoneSurrogate(surr), false)
+
+    // clampText mid-ZWJ ('👩‍💻' is 5 UTF-16 units) -> steps back before entire ZWJ sequence
+    for (let pad = 4996; pad <= 4999; pad += 1) {
+      const res = clampText(`${'a'.repeat(pad)}👩‍💻x`)
+      assert.equal(res, 'a'.repeat(pad))
+      assert.ok(res.length <= MAX_DRAFT_LENGTH)
+      assert.equal(hasLoneSurrogate(res), false)
+    }
+
+    // clampText mid-combining character ('e\u0301' is 2 UTF-16 units) -> never leaves bare 'e'
+    const comb = clampText(`${'a'.repeat(4999)}e\u0301x`)
+    assert.equal(comb, 'a'.repeat(4999))
+
+    // Existing v0.1.0 entry with 2,600 '😀' (5,200 UTF-16 units) is NOT truncated by parseDrafts
+    const legacyRaw = {
+      v: 1,
+      items: [{ id: 'legacy-1', text: emoji2600, parkedAt: 1000, updatedAt: 1000 }],
+      deleted: []
+    }
+    const parsed = parseDrafts(legacyRaw)
+    assert.equal(parsed.status, 'ok')
+    assert.equal(parsed.data.items[0].text, emoji2600)
+    assert.equal(parsed.data.items[0].text.length, 5200)
+
+    // Editing that entry clamps it to <= 5,000 UTF-16 units (2,500 '😀')
+    const edited = editDraft(parsed.data, 'legacy-1', emoji2600, 2000)
+    assert.equal(edited.items[0].text, emoji2500)
+    assert.equal(edited.items[0].text.length, 5000)
+    assert.equal(hasLoneSurrogate(edited.items[0].text), false)
+  })
+
+  test('U2-05: decidePark detects duplicates in items (ignoring trailing whitespace) but not leading whitespace or deleted', () => {
+    let drafts = createEmptyDrafts()
+    drafts = parkDraft(drafts, 'target draft', 1000, 'id-target').drafts
+    drafts = markCopied(drafts, 'id-target', 1500)
+    drafts = parkDraft(drafts, 'middle', 2000, 'id-mid').drafts
+    drafts = parkDraft(drafts, 'top', 3000, 'id-top').drafts
+    drafts = parkDraft(drafts, 'deleted text', 3500, 'id-del').drafts
+    drafts = deleteDraft(drafts, 'id-del', 4000).drafts
+
+    const before = cloneDrafts(drafts)
+
+    // Exact match with items[2] (which has copiedAt)
+    const exactDup = decidePark(drafts, 'target draft')
+    assert.equal(exactDup.kind, 'duplicate')
+    assert.equal(exactDup.existing.id, 'id-target')
+    assert.equal(exactDup.existing.copiedAt, 1500)
+
+    // Differs only in trailing whitespace -> still duplicate
+    const trailingDup = decidePark(drafts, 'target draft   \n\t ')
+    assert.equal(trailingDup.kind, 'duplicate')
+    assert.equal(trailingDup.existing.id, 'id-target')
+
+    // Original drafts completely unchanged (order and copiedAt preserved)
+    assert.deepEqual(drafts, before)
+    assert.equal(drafts.items[2].id, 'id-target')
+    assert.equal(drafts.items[2].copiedAt, 1500)
+
+    // Differs in leading whitespace -> NOT duplicate, parks normally
+    assert.deepEqual(decidePark(drafts, '  target draft'), { kind: 'park', text: '  target draft' })
+
+    // Matches deleted[0] -> NOT duplicate, parks normally
+    assert.deepEqual(decidePark(drafts, 'deleted text'), { kind: 'park', text: 'deleted text' })
+  })
+
+  test('U2-06: formatNumber adds comma thousands separators independent of locale', () => {
+    assert.equal(formatNumber(0), '0')
+    assert.equal(formatNumber(42), '42')
+    assert.equal(formatNumber(999), '999')
+    assert.equal(formatNumber(1000), '1,000')
+    assert.equal(formatNumber(5000), '5,000')
+    assert.equal(formatNumber(12000), '12,000')
+    assert.equal(formatNumber(1234567), '1,234,567')
+  })
+
+  test('U2-07: pickLatest selects highest parkedAt (including restored), never highest updatedAt', () => {
+    let drafts = createEmptyDrafts()
+    drafts = parkDraft(drafts, 'oldest', 1000, 'id-1').drafts
+    drafts = parkDraft(drafts, 'middle', 2000, 'id-2').drafts
+    drafts = parkDraft(drafts, 'newest', 3000, 'id-3').drafts
+    // Edit oldest so it has the highest updatedAt
+    drafts = editDraft(drafts, 'id-1', 'oldest edited later', 90_000)
+
+    assert.equal(pickLatest(drafts)?.id, 'id-3')
+
+    // Delete id-1 then restore it at t=5000 -> restored item gets parkedAt=5000 and becomes latest
+    drafts = deleteDraft(drafts, 'id-1', 4000).drafts
+    drafts = restoreDeleted(drafts, 'id-1', 5000).drafts
+    const latestAfterRestore = pickLatest(drafts)
+    assert.ok(latestAfterRestore)
+    assert.equal(latestAfterRestore.id, 'id-1')
+    assert.equal(latestAfterRestore.parkedAt, 5000)
+  })
+
+  test('U2-08: applyInbox copied takes max(copiedAt) even out of order and skips deleted or edited drafts', () => {
+    let drafts = createEmptyDrafts()
+    drafts = parkDraft(drafts, 'alpha', 1000, 'id-1').drafts
+    drafts = parkDraft(drafts, 'beta', 2000, 'id-2').drafts
+    drafts = deleteDraft(parkDraft(drafts, 'gone', 1500, 'id-del').drafts, 'id-del', 2500).drafts
+
+    const opT1: InboxEntry = {
+      key: makeInboxKey(3000, 'id-1-c1'),
+      op: { v: 1, op: 'copied', id: 'id-1', text: 'alpha', at: 3000 }
+    }
+    const opT2: InboxEntry = {
+      key: makeInboxKey(5000, 'id-1-c2'),
+      op: { v: 1, op: 'copied', id: 'id-1', text: 'alpha', at: 5000 }
+    }
+
+    // In-order [t1, t2] and out-of-order [t2, t1] produce identical result with copiedAt = t2
+    const inOrder = applyInbox(drafts, [opT1, opT2])
+    const outOfOrder = applyInbox(drafts, [opT2, opT1])
+    assert.deepEqual(outOfOrder, inOrder)
+    assert.equal(inOrder.items[1].id, 'id-1')
+    assert.equal(inOrder.items[1].copiedAt, 5000)
+    assert.equal(inOrder.items[1].text, 'alpha')
+    assert.equal(inOrder.items[1].parkedAt, 1000)
+    assert.deepEqual(
+      inOrder.items.map((item) => item.id),
+      ['id-2', 'id-1']
+    )
+
+    // Applying an older copied op after copiedAt is already 5000 keeps 5000
+    const afterOlder = applyInbox(inOrder, [opT1])
+    assert.equal(afterOlder.items[1].copiedAt, 5000)
+
+    // Deleted item and edited item (text mismatch) are skipped silently
+    const editedDrafts = editDraft(drafts, 'id-2', 'beta edited', 6000)
+    const afterSkipped = applyInbox(editedDrafts, [
+      { key: makeInboxKey(7000, 'del-c'), op: { v: 1, op: 'copied', id: 'id-del', text: 'gone', at: 7000 } },
+      { key: makeInboxKey(7001, 'edit-c'), op: { v: 1, op: 'copied', id: 'id-2', text: 'beta', at: 7001 } }
+    ])
+    assert.deepEqual(afterSkipped, editedDrafts)
+    assert.equal(afterSkipped.items[0].copiedAt, undefined)
+
+    // Park + copied in the same batch applies both cleanly
+    const combined = applyInbox(createEmptyDrafts(), [
+      { key: makeInboxKey(8001, 'p1-c'), op: { v: 1, op: 'copied', id: 'p1', text: 'fresh', at: 8001 } },
+      { key: makeInboxKey(8000, 'p1'), op: { v: 1, op: 'park', id: 'p1', text: 'fresh', at: 8000 } }
+    ])
+    assert.equal(combined.items.length, 1)
+    assert.equal(combined.items[0].id, 'p1')
+    assert.equal(combined.items[0].copiedAt, 8001)
+  })
+
+  test('U2-09: pickLatest returns null when items is empty even if deleted is non-empty', () => {
+    let drafts = parkDraft(createEmptyDrafts(), 'was here', 1000, 'id-1').drafts
+    drafts = deleteDraft(drafts, 'id-1', 2000).drafts
+
+    assert.equal(drafts.items.length, 0)
+    assert.equal(drafts.deleted.length, 1)
+    assert.equal(pickLatest(drafts), null)
+    assert.equal(pickLatest(createEmptyDrafts()), null)
+  })
+
+  test('U2-11: truncatePreview for 14-char last-line and 24-char copy-tooltip preserves graphemes and collapses newlines', () => {
+    const raw = '第一行\n第二行😀👩‍💻e\u0301很长很长的一段草稿内容用于验证状态栏截取'
+    const p14 = truncatePreview(raw, COPY_PREVIEW_CHARS)
+    const p24 = truncatePreview(raw, TOOLTIP_PREVIEW_CHARS)
+
+    assert.equal(p14.includes('\n'), false)
+    assert.equal(p24.includes('\n'), false)
+    assert.equal(p14.endsWith('…'), true)
+    assert.equal(p24.endsWith('…'), true)
+    assert.equal(hasLoneSurrogate(p14), false)
+    assert.equal(hasLoneSurrogate(p24), false)
+    assert.equal(p14, '第一行 第二行😀👩‍💻e\u0301很长很长…')
   })
 })
